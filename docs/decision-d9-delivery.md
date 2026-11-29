@@ -5,7 +5,7 @@
 | Decision | **D9** — the delivery guarantee for jobs on `queue:jobs` (`ingest`, `digest`, `retention`, `topic_clusters`, `sitemap_scan`, `insights`), the duplicate/loss rule per type, retry and terminal state, where a failed job is visible, and who may replay it |
 | Blocks | **V6-20** (Wave 2) and **gate V6-2G box 1** |
 | Risk | [R5](risk-register-v6.md#r5) — fix-before-launch |
-| Status | **APPROVED 2026-11-29 — C, the durable job record.** The record is [`preflight-v6.md` → Recorded decision D9](preflight-v6.md#recorded-decision-d9); the approving worksheet below stays as written, and no option was implemented and no code, migration or flag changed with the signature |
+| Status | **APPROVED 2026-11-29 — C, the durable job record.** The record is [`preflight-v6.md` → Recorded decision D9](preflight-v6.md#recorded-decision-d9); the worksheet below is filled and ticked from it, and no option was implemented and no code, migration or flag changed with the signature |
 | Neutral record | The full option menu, per-type consequences and the scenario matrix are [`preflight-v6.md` §Appendix — D9](preflight-v6.md#appendix--d9-decision-brief). This brief adds the one thing that appendix deliberately withholds: a named combination and the reasons for it |
 | Evidence base | [`worker-delivery.md`](worker-delivery.md) (per-type matrix, findings 2–7, the 2026-11-26 crash/duplicate/unknown rehearsal), `services/delivery.py` (the seam, `NullDelivery`), `services/redis.py`, `worker.py`, `services/integrations.py`, `scripts/gate_v6_2g/` |
 | Date written | 2026-11-27 |
@@ -671,10 +671,11 @@ gives the verdict against it.
 
 ## 12. Signature
 
-**What is still open, row by row.** Ten decisions and three fields. "Gates"
-names what cannot proceed without that answer; V6-20 starts only once the whole
-row is signed, and box 1 of gate V6-2G cannot be signed before V6-20's matrix
-runs, whatever is chosen here.
+**What the signature answers, row by row.** Ten decisions and three fields,
+filled at the end of this section on 2026-11-29. "Gates" names what cannot
+proceed without that answer; V6-20 may start now that the row is signed, and box
+1 of gate V6-2G still cannot be signed before V6-20's matrix runs, whatever was
+chosen here.
 
 | Row | Recommended | If you choose otherwise | Gates |
 |---|---|---|---|
@@ -695,19 +696,19 @@ To sign, record on this row (and copy into `plans/PLAN_V6.md` §4 and
 
 | Field | Value |
 |---|---|
-| Mechanism | ☐ C durable job record (recommended — accepts §6's one-commit claim/record window, bounded by the claim's own takeover) ☐ B Redis ack list ☐ A status quo + reword V6-20 |
-| Duplicate/loss rule | ☐ three classes as in 8.2 (recommended) ☐ one rule ☐ six answers |
-| Retry | ☐ per-class (recommended): `ingest` 6 attempts (first + 1 m / 5 m / 30 m / 2 h / 6 h, 8 h 36 m), periodic 4 attempts (first + 1 m / 15 m / 2 h, 2 h 16 m) against a 24 h producer tick, `digest` 1 per period, then `dead` ☐ other: |
-| `digest` retry vs suppression (8.3 × 8.4, open point at the end of 8.7) | ☐ A (recommended): a `dead` period waits for replay, and a recipient-level failure is recorded on its row without ending the job ☐ B: `digest` is exempt from suppression for its own period, so the next `digest_hour` re-enqueues with `not_before` advanced ☐ other: |
-| Producer suppression | ☐ a live row (`queued`, `processing` or `dead`) blocks a new job for the same key until it settles or is replayed, and every recovery moves that row instead of inserting a second one (recommended — this is also what keeps a tick out of a retry cycle, 8.3); no producer `UPDATE`s a job row, and the counter is split so only a `dead` blocker is paged ☐ only a `dead` row blocks ☐ carry the attempt budget across re-enqueues ☐ none (repeats every tick) |
-| Visibility | ☐ `dead` rows + ops counters + 30-day purge, `digest_recipients` cleared at `sent` (recommended) ☐ other: |
-| Replay | ☐ operator CLI + `platform_audit_logs` (recommended); a replay keeps `attempt` and raises `max_attempts` by one profile, it never resets the count (8.6) ☐ a replay resets `attempt` to 0 (not recommended: it erases the history the dead count and the log pairing rely on) ☐ other: |
-| `digest` duplicate | ☐ stamp `sending` before the send + per-recipient record (recommended: at-most-once per recipient, detected loss) ☐ accept and count duplicates (class downgrade) ☐ guard: |
-| `digest_recipients` under B — only if B is signed | ☐ the same PostgreSQL table (recommended: a `sending` row has to survive a restart) ☐ Redis keys only, accepting that a Redis loss can re-send a `sending` recipient ☐ not applicable (C signed) |
-| Migration in V6-20 scope | ☐ yes — C's record, or B's if the row above chooses the table ☐ not applicable |
-| Approver / role | |
-| Date | |
-| Evidence link | |
+| Mechanism | ☑ C durable job record (recommended — accepts §6's one-commit claim/record window, bounded by the claim's own takeover) ☐ B Redis ack list ☐ A status quo + reword V6-20 |
+| Duplicate/loss rule | ☑ three classes as in 8.2 (recommended) ☐ one rule ☐ six answers |
+| Retry | ☑ per-class (recommended): `ingest` 6 attempts (first + 1 m / 5 m / 30 m / 2 h / 6 h, 8 h 36 m), periodic 4 attempts (first + 1 m / 15 m / 2 h, 2 h 16 m) against a 24 h producer tick, `digest` 1 per period, then `dead` ☐ other: |
+| `digest` retry vs suppression (8.3 × 8.4, open point at the end of 8.7) | ☑ A (recommended): a `dead` period waits for replay, and a recipient-level failure is recorded on its row without ending the job ☐ B: `digest` is exempt from suppression for its own period, so the next `digest_hour` re-enqueues with `not_before` advanced ☐ other: |
+| Producer suppression | ☑ a live row (`queued`, `processing` or `dead`) blocks a new job for the same key until it settles or is replayed, and every recovery moves that row instead of inserting a second one (recommended — this is also what keeps a tick out of a retry cycle, 8.3); no producer `UPDATE`s a job row, and the counter is split so only a `dead` blocker is paged ☐ only a `dead` row blocks ☐ carry the attempt budget across re-enqueues ☐ none (repeats every tick) |
+| Visibility | ☑ `dead` rows + ops counters + 30-day purge, `digest_recipients` cleared at `sent` (recommended) ☐ other: |
+| Replay | ☑ operator CLI + `platform_audit_logs` (recommended); a replay keeps `attempt` and raises `max_attempts` by one profile, it never resets the count (8.6) ☐ a replay resets `attempt` to 0 (not recommended: it erases the history the dead count and the log pairing rely on) ☐ other: |
+| `digest` duplicate | ☑ stamp `sending` before the send + per-recipient record (recommended: at-most-once per recipient, detected loss) ☐ accept and count duplicates (class downgrade) ☐ guard: |
+| `digest_recipients` under B — only if B is signed | ☐ the same PostgreSQL table (recommended: a `sending` row has to survive a restart) ☐ Redis keys only, accepting that a Redis loss can re-send a `sending` recipient ☑ not applicable (C signed) |
+| Migration in V6-20 scope | ☑ yes — C's record, or B's if the row above chooses the table ☐ not applicable |
+| Approver / role | Jacky — repository owner, single approver for all roles |
+| Date | 2026-11-29 |
+| Evidence link | [Recorded decision D9](preflight-v6.md#recorded-decision-d9) |
 
-D9 is recorded as APPROVED on 2026-11-29 in [`preflight-v6.md` → Recorded decision D9](preflight-v6.md#recorded-decision-d9): C, the durable job record; the approving row above stays this brief's own worksheet and is not the record. V6-20 may start, and R5
+D9 is recorded as APPROVED on 2026-11-29 in [`preflight-v6.md` → Recorded decision D9](preflight-v6.md#recorded-decision-d9): C, the durable job record. The approving row above is filled and ticked from that record; V6-20 may start, and R5
 closes with V6-20's matrix — not before.
