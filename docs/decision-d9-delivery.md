@@ -5,7 +5,7 @@
 | Decision | **D9** — the delivery guarantee for jobs on `queue:jobs` (`ingest`, `digest`, `retention`, `topic_clusters`, `sitemap_scan`, `insights`), the duplicate/loss rule per type, retry and terminal state, where a failed job is visible, and who may replay it |
 | Blocks | **V6-20** (Wave 2) and **gate V6-2G box 1** |
 | Risk | [R5](risk-register-v6.md#r5) — fix-before-launch |
-| Status | **UNAPPROVED — awaiting the owner's signature.** This document is a proposal; no option is implemented and no code, migration or flag changes with it |
+| Status | **APPROVED 2026-11-29 — C, the durable job record.** The record is [`preflight-v6.md` → Recorded decision D9](preflight-v6.md#recorded-decision-d9); the approving worksheet below stays as written, and no option was implemented and no code, migration or flag changed with the signature |
 | Neutral record | The full option menu, per-type consequences and the scenario matrix are [`preflight-v6.md` §Appendix — D9](preflight-v6.md#appendix--d9-decision-brief). This brief adds the one thing that appendix deliberately withholds: a named combination and the reasons for it |
 | Evidence base | [`worker-delivery.md`](worker-delivery.md) (per-type matrix, findings 2–7, the 2026-11-26 crash/duplicate/unknown rehearsal), `services/delivery.py` (the seam, `NullDelivery`), `services/redis.py`, `worker.py`, `services/integrations.py`, `scripts/gate_v6_2g/` |
 | Date written | 2026-11-27 |
@@ -709,5 +709,5 @@ To sign, record on this row (and copy into `plans/PLAN_V6.md` §4 and
 | Date | |
 | Evidence link | |
 
-Until that row is filled, D9 stays **UNAPPROVED** ([`PENDING — Recorded decision D9`](preflight-v6.md#pending--recorded-decision-d9)), V6-20 stays blocked, and R5
-stays open with its owner recorded.
+D9 is recorded as APPROVED on 2026-11-29 in [`preflight-v6.md` → Recorded decision D9](preflight-v6.md#recorded-decision-d9): C, the durable job record; the approving row above stays this brief's own worksheet and is not the record. V6-20 may start, and R5
+closes with V6-20's matrix — not before.
