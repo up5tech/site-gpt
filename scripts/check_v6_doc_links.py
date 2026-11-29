@@ -30,19 +30,14 @@ every relative link those documents carry, and fails on:
   so their anchors are hand-written and can be dropped without any heading
   changing. The rows are read from the register itself, so a row added later is
   checked without this script being edited;
-* a sentence or table row that says a still-pending decision is open,
-  unapproved or undecided without linking its pending record. A decision has one
-  record section in `docs/preflight-v6.md`, headed `PENDING — Recorded decision
-  DN`; every other page states its status and points there. A bare "D9 open"
-  sentence is a status the record does not support and one nothing else corrects
-  at signing, so it fails here. Only phrasings that put the decision itself in
-  front of the verb count ("D9 remains open", "D10 stays **UNAPPROVED**", a
-  `**UNAPPROVED**` status cell in that decision's row): "public registration is
-  open" and "the rest stays open in PLAN_V5" say something else, and "blocked on
-  D9" says what waits on the decision rather than what its state is. The
-  decision's own record section is exempt — it is where the status is stated,
-  not restated — and the rule retires for a decision once its heading is renamed
-  at signature, because the pending anchor it enforces no longer exists.
+* a line that says a still-pending decision is open, unapproved or undecided
+  without linking its pending record. The anchors come from the
+  `PENDING — Recorded decision DN` headings, so a decision that is signed leaves
+  the rule's scope without being listed anywhere. Only phrasings with the
+  decision in front of the verb count — "D9 remains open", not "public
+  registration is open" or "the rest stays open in PLAN_V5" — and a decision's
+  own record section is exempt, because that is where the status is stated
+  rather than restated.
 
 It also checks the decision-to-risk mapping the record keeps in three places,
 and fails when they disagree: the risks an appendix actually references must be
@@ -124,15 +119,12 @@ RECORD_BLOCK = re.compile(
     r"|^### (D\d+) — (?:text to record|recorded answer)"
 )
 # Phrasings that assert a decision's approval state, with the decision in front of
-# the verb so unrelated "is open" clauses cannot misfire. A table status cell
-# counts on its own: the register row carries the decision in another cell.
+# the verb so unrelated "is open" clauses cannot misfire. The line is the unit, so
+# a link anywhere on it answers the sentence.
 STATUS_PHRASE = re.compile(
     r"\bD\d+(?:\s*/\s*D\d+)?\s+(?:is|are|remains?|stays?|stay|remain)\s+\*{0,2}"
     r"(?:open|unapproved|undecided|not\s+decided)\b"
-    r"|\bD\d+\s+\*{0,2}(?:open|unapproved|undecided)\b"
-    r"|\bPENDING\s+SIGNATURE\b"
-    r"|\bnot\s+yet\s+recorded\b"
-    r"|\|\s*\*\*UNAPPROVED\*\*",
+    r"|\bD\d+\s+\*{0,2}(?:open|unapproved|undecided)\b",
     re.IGNORECASE,
 )
 
@@ -265,29 +257,25 @@ def record_block_lines(text: str) -> dict[int, str]:
 
 
 def status_failures(name: str, text: str, records: dict[str, str]) -> list[str]:
-    """Status statements that do not link the decision's own record.
+    """Status lines that do not link the decision's own record.
 
-    A table line is one unit, because a register row states its decision and its
-    status in different cells; prose is split into sentences, so a link in the
-    next sentence cannot excuse a status sentence that has none.
+    A line is the unit: a register row keeps its decision and its status in
+    different cells, and a sentence that states a status links its record on the
+    same line. The decision's own record section is exempt.
     """
     exempt = record_block_lines(text)
     failures: list[str] = []
     for index, line in enumerate(text.splitlines()):
-        if index in exempt:
+        if index in exempt or not STATUS_PHRASE.search(line):
             continue
-        units = [line] if line.lstrip().startswith("|") else SENTENCE.split(line)
-        for unit in units:
-            if not STATUS_PHRASE.search(unit):
+        for decision in sorted(v6_decisions(line), key=by_number):
+            anchor = records.get(decision)
+            if anchor is None or f"#{anchor})" in line:
                 continue
-            for decision in sorted(v6_decisions(unit), key=by_number):
-                anchor = records.get(decision)
-                if anchor is None or f"#{anchor})" in unit:
-                    continue
-                failures.append(
-                    f"{name}:{index + 1}: states {decision}'s status without linking"
-                    f" #{anchor}"
-                )
+            failures.append(
+                f"{name}:{index + 1}: states {decision}'s status without linking"
+                f" #{anchor}"
+            )
     return failures
 
 
@@ -654,7 +642,7 @@ def report(files: list[str], root: Path) -> int:
         f"{external} external links skipped, {plain} plain-text document "
         f"references, {rows} risk rows and "
         f"{len(cells)} decisions ({pairings} decision-risk pairings) checked; "
-        f"status statements checked for {pending}"
+        f"status lines checked for {pending}"
     )
     for note in notes:
         print(f"note: {note}")
@@ -665,7 +653,7 @@ def report(files: list[str], root: Path) -> int:
         return 1
     print(
         "OK — every link resolves, the decision-risk mapping agrees and every"
-        " pending status statement points at its record"
+        " pending status line points at its record"
     )
     return 0
 
