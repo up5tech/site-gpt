@@ -11,7 +11,7 @@
 | Date written | 2026-11-27 |
 | Revised | 2026-11-28 — stress-test amendments: per-class retry, producer suppression, `digest` stamped before the send; then §8.3's producer clock corrected and the exclusion moved to the live-row index; then the suppression counter split by blocker, the no-producer-`UPDATE` rule and their test pin |
 
-## 1. What the signature has to answer
+## 1. What the signature answers
 
 1. **Where the guarantee lives** — no queue-level guarantee (today), a Redis
    acknowledgement list, or a durable job record in PostgreSQL.
@@ -408,8 +408,8 @@ unchanged.
 
 A reaper returns a row whose lease is older than **30 min**, and a handler
 renews its lease while it runs: the interactive budget ends at 8 h 36 m and the
-periodic one at 2 h 16 m, both well past the lease. All numbers are proposals;
-the signature fixes them.
+periodic one at 2 h 16 m, both well past the lease. All numbers were proposals;
+the signature fixed them at these values.
 
 **8.4 Producer suppression: the attempt budget survives the producer.** Bounded
 attempts bound a *job*, not the *work*. `enqueue_due_insights`,
@@ -689,7 +689,7 @@ chosen here.
 | `digest` duplicate | stamp `sending` before the send + per-recipient row (detected loss) | accepting duplicates is customer-visible and unfixable afterwards; there is no guard to sign instead, because SMTP has no idempotency key | box 1 · V6-20 Done-when |
 | `digest_recipients` under B | the same PostgreSQL table | Redis keys only: B stays schema-free, but a flush resurrects a `sending` recipient as a duplicate email | only if B is signed |
 | Migration in V6-20 scope | yes — 2 tables | "not applicable" is honest only if B runs its per-recipient record in Redis; otherwise V6-20 ships without the record the rest of this brief is built on | V6-20 scope |
-| Approver / role, Date, Evidence link | fill in | a signature with no evidence link cannot be checked by the next reader | closes D9 |
+| Approver / role, Date, Evidence link | filled 2026-11-29 — see §12 | a signature with no evidence link cannot be checked by the next reader | closes D9 |
 
 To sign, record on this row (and copy into `plans/PLAN_V6.md` §4 and
 [risk R5](risk-register-v6.md#r5)):

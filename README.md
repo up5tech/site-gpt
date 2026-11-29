@@ -880,7 +880,7 @@ V6 is the production-readiness plan in [`plans/PLAN_V6.md`](plans/PLAN_V6.md).
 (hosted core, `BILLING_ENABLED=false`, `PLATFORM_CONSOLE_ENABLED=false`):
 V6-01…V6-04 are done, and the ten Wave 0/Wave 1 decisions (D1–D8, D11, D13) were
 approved on 2026-11-24 by the repository owner, recorded as the single approver
-for all roles. D12 is not applicable because Track B was not chosen; D9 and D10 are recorded in
+for all roles. D12 is not applicable because Track B was not chosen; the D9 and D10 answers are in
 [Recorded decision D9](docs/preflight-v6.md#recorded-decision-d9) and
 [Recorded decision D10](docs/preflight-v6.md#recorded-decision-d10).
 The recorded answers, owners and consequences are in
