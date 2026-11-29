@@ -709,5 +709,5 @@ To sign, record on this row (and copy into `plans/PLAN_V6.md` §4 and
 | Date | |
 | Evidence link | |
 
-Until that row is filled, D9 stays **UNAPPROVED**, V6-20 stays blocked, and R5
+Until that row is filled, D9 stays **UNAPPROVED** ([`PENDING — Recorded decision D9`](preflight-v6.md#pending--recorded-decision-d9)), V6-20 stays blocked, and R5
 stays open with its owner recorded.

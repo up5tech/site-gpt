@@ -29,7 +29,20 @@ every relative link those documents carry, and fails on:
   anchor, or with an anchor naming a different row — the rows are table rows,
   so their anchors are hand-written and can be dropped without any heading
   changing. The rows are read from the register itself, so a row added later is
-  checked without this script being edited.
+  checked without this script being edited;
+* a sentence or table row that says a still-pending decision is open,
+  unapproved or undecided without linking its pending record. A decision has one
+  record section in `docs/preflight-v6.md`, headed `PENDING — Recorded decision
+  DN`; every other page states its status and points there. A bare "D9 open"
+  sentence is a status the record does not support and one nothing else corrects
+  at signing, so it fails here. Only phrasings that put the decision itself in
+  front of the verb count ("D9 remains open", "D10 stays **UNAPPROVED**", a
+  `**UNAPPROVED**` status cell in that decision's row): "public registration is
+  open" and "the rest stays open in PLAN_V5" say something else, and "blocked on
+  D9" says what waits on the decision rather than what its state is. The
+  decision's own record section is exempt — it is where the status is stated,
+  not restated — and the rule retires for a decision once its heading is renamed
+  at signature, because the pending anchor it enforces no longer exists.
 
 It also checks the decision-to-risk mapping the record keeps in three places,
 and fails when they disagree: the risks an appendix actually references must be
@@ -97,6 +110,31 @@ PLAIN_DOC = re.compile(
     r"(?<![\w/.-])((?:docs|plans)/[A-Za-z0-9._/-]+\.md|README\.md)"
 )
 EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
+
+# A pending decision's record heading. The anchor a status sentence must link is
+# this heading's slug; once the heading is renamed at signature the rule retires
+# for that decision, because the record it pointed at is no longer pending.
+PENDING_RECORD_HEADING = re.compile(
+    r"^#{2,3} PENDING — Recorded decision (D\d+)$", re.MULTILINE
+)
+# The decision's own record section — and the plan's copy of it — states the
+# status deliberately, so it is where the rule must not look.
+RECORD_BLOCK = re.compile(
+    r"^#{2,3} (?:PENDING — Recorded decision|Recorded decision) (D\d+)$"
+    r"|^### (D\d+) — (?:text to record|recorded answer)"
+)
+# Phrasings that assert a decision's approval state, with the decision in front of
+# the verb so unrelated "is open" clauses cannot misfire. A table status cell
+# counts on its own: the register row carries the decision in another cell.
+STATUS_PHRASE = re.compile(
+    r"\bD\d+(?:\s*/\s*D\d+)?\s+(?:is|are|remains?|stays?|stay|remain)\s+\*{0,2}"
+    r"(?:open|unapproved|undecided|not\s+decided)\b"
+    r"|\bD\d+\s+\*{0,2}(?:open|unapproved|undecided)\b"
+    r"|\bPENDING\s+SIGNATURE\b"
+    r"|\bnot\s+yet\s+recorded\b"
+    r"|\|\s*\*\*UNAPPROVED\*\*",
+    re.IGNORECASE,
+)
 
 # The decision register's header, the appendix headings and the sign-off item
 # that copies an approval into the risk rows.
@@ -170,6 +208,87 @@ def referenced_risks(text: str) -> set[str]:
 
 def v6_decisions(text: str) -> set[str]:
     return {f"D{number}" for number in DECISION.findall(V5_DECISION.sub("", text))}
+
+
+# Status sentences are checked on the pages that carry this record's decisions.
+# The V5 plan and the V5 documents use the same D-numbers for V5's decisions, so
+# "D10–D12 are unapproved" there is a different D10: out of scope by name rather
+# than by hoping the wording differs. The two V6 pages whose filenames do not
+# say so are named here.
+STATUS_PAGE_EXTRA = (
+    "README.md",
+    "docs/decision-d9-delivery.md",
+    "docs/worker-delivery.md",
+)
+
+
+def status_pages(root: Path) -> set[str]:
+    """The pages whose decision statuses are this record's."""
+    pages = {
+        path.relative_to(root).as_posix() for path in (root / "docs").glob("*v6*.md")
+    }
+    pages.add("plans/PLAN_V6.md")
+    pages.update(STATUS_PAGE_EXTRA)
+    return pages
+
+
+def pending_records(preflight_text: str) -> dict[str, str]:
+    """Each still-pending decision, and the anchor a status sentence must link.
+
+    Read from the headings themselves, so a decision that is signed — D1–D8, D11
+    and D13 now — is out of scope without being named here.
+    """
+    return {
+        match.group(1): github_slug(match.group(0).lstrip("#").strip())
+        for match in PENDING_RECORD_HEADING.finditer(preflight_text)
+    }
+
+
+def record_block_lines(text: str) -> dict[int, str]:
+    """Line index -> decision, for the lines inside a decision's record block."""
+    inside: dict[int, str] = {}
+    decision: str | None = None
+    level = 0
+    for index, line in enumerate(text.splitlines()):
+        match = RECORD_BLOCK.match(line)
+        if match:
+            decision = next(group for group in match.groups() if group)
+            level = len(line) - len(line.lstrip("#"))
+            inside[index] = decision
+            continue
+        if line.startswith("#"):
+            if decision is not None and len(line) - len(line.lstrip("#")) <= level:
+                decision = None
+        if decision is not None:
+            inside[index] = decision
+    return inside
+
+
+def status_failures(name: str, text: str, records: dict[str, str]) -> list[str]:
+    """Status statements that do not link the decision's own record.
+
+    A table line is one unit, because a register row states its decision and its
+    status in different cells; prose is split into sentences, so a link in the
+    next sentence cannot excuse a status sentence that has none.
+    """
+    exempt = record_block_lines(text)
+    failures: list[str] = []
+    for index, line in enumerate(text.splitlines()):
+        if index in exempt:
+            continue
+        units = [line] if line.lstrip().startswith("|") else SENTENCE.split(line)
+        for unit in units:
+            if not STATUS_PHRASE.search(unit):
+                continue
+            for decision in sorted(v6_decisions(unit), key=by_number):
+                anchor = records.get(decision)
+                if anchor is None or f"#{anchor})" in unit:
+                    continue
+                failures.append(
+                    f"{name}:{index + 1}: states {decision}'s status without linking"
+                    f" #{anchor}"
+                )
+    return failures
 
 
 def decision_register(text: str) -> dict[str, set[str]]:
@@ -481,6 +600,13 @@ def check(
                 )
 
     preflight = root / PREFLIGHT
+    if preflight.is_file():
+        records = pending_records(document(preflight).text)
+        pages = status_pages(root)
+        for name in files:
+            source = root / name
+            if records and name in pages and source.is_file():
+                failures.extend(status_failures(name, document(source).text, records))
     if preflight.is_file() and register.is_file():
         failures.extend(
             mapping_failures(document(register).text, document(preflight).text)[0]
@@ -521,11 +647,14 @@ def report(files: list[str], root: Path) -> int:
     preflight = documents.get(root / PREFLIGHT)
     cells = decision_register(preflight.text) if preflight else {}
     pairings = sum(len(risks) for risks in cells.values())
+    records = pending_records(preflight.text) if preflight else {}
+    pending = ", ".join(sorted(records, key=by_number)) or "none left"
     print(
         f"\n{relative} relative links ({fragments} with a fragment), "
         f"{external} external links skipped, {plain} plain-text document "
         f"references, {rows} risk rows and "
-        f"{len(cells)} decisions ({pairings} decision-risk pairings) checked"
+        f"{len(cells)} decisions ({pairings} decision-risk pairings) checked; "
+        f"status statements checked for {pending}"
     )
     for note in notes:
         print(f"note: {note}")
@@ -534,7 +663,10 @@ def report(files: list[str], root: Path) -> int:
         for failure in failures:
             print(f"  {failure}")
         return 1
-    print("OK — every link resolves and the decision-risk mapping agrees")
+    print(
+        "OK — every link resolves, the decision-risk mapping agrees and every"
+        " pending status statement points at its record"
+    )
     return 0
 
 
