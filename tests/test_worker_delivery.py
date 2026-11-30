@@ -1,15 +1,13 @@
-"""The V6-20 delivery seam: envelope, one claim per job, unchanged failure count.
+"""The V6-20 delivery seam: one claim per job, one settle, unchanged counting.
 
-What is pinned here is the seam only, not a delivery guarantee — D9 is still
-UNAPPROVED, so `NullDelivery` must reproduce today's behaviour exactly while the
-envelope makes a job identifiable:
+D9 chose the durable record, so `SqlDelivery` is the shipped implementation; the
+consumer scenarios here replace `worker.SqlDelivery` with `NullDelivery` so they
+pin the loop's shape without a database:
 
-* `enqueue_job` mints `job_id` and `attempt` and leaves every producer field and
-  the top-level `type` untouched (the payload contract is additive, not
-  replaced);
-* a job pushed before the seam — or by hand with `redis-cli` — carries no
-  envelope and is normalised at pop time, keeping its identity if it already had
-  one;
+* `enqueue_job` writes the durable row and then pushes a wake-up nudge; a
+  suppressed enqueue pushes nothing (the row is the job, the nudge is latency);
+* a payload pushed before the cutover — or by hand with `redis-cli` — is drained
+  into a row by `SqlDelivery` and keeps its identity if it already had one;
 * the consumer claims exactly once per job, completes exactly once when the
   handler returns and fails exactly once when it raises;
 * a failure still writes one `worker.job.failed` event and one increment of the
@@ -106,8 +104,14 @@ def _run_consumer(pops, handlers, stop, *, seam=None, on_pop=None):
         )
         stack.enter_context(patch.object(worker, "dispose_engine", MagicMock()))
         stack.enter_context(patch.object(worker, "_JOB_HANDLERS", handlers))
-        if seam is not None:
-            stack.enter_context(patch.object(worker, "NullDelivery", seam))
+        if seam is None:
+            # The consumer scenarios pin the loop, not D9's storage: without a
+            # seam, keep the database out of them.
+            seam = lambda *a, **k: delivery.NullDelivery(  # noqa: E731
+                k.get("client"),
+                note_failure=k.get("note_failure", delivery.note_job_failure),
+            )
+        stack.enter_context(patch.object(worker, "SqlDelivery", seam))
         asyncio.run(worker.worker(stop=stop))
     return queue
 
@@ -163,20 +167,18 @@ class AckListDelivery:
 
 
 class EnvelopeTests(unittest.TestCase):
-    def test_enqueue_job_mints_an_id_and_an_attempt_and_changes_nothing_else(self):
+    def test_enqueue_job_writes_a_row_then_pushes_only_a_nudge(self):
         fake = MagicMock()
         fake.lpush = AsyncMock()
-        with patch.object(redis_mod, "redis_client", fake):
+        with patch.object(redis_mod, "redis_client", fake), patch.object(
+            redis_mod, "enqueue_row", return_value=True
+        ) as write_row:
             asyncio.run(redis_mod.enqueue_job({"type": "ingest", "website_id": "w1"}))
 
+        write_row.assert_called_once_with({"type": "ingest", "website_id": "w1"})
         key, raw = fake.lpush.call_args.args
-        payload = json.loads(raw)
         self.assertEqual(key, "queue:jobs")
-        self.assertEqual(payload["type"], "ingest")
-        self.assertEqual(payload["website_id"], "w1")
-        self.assertEqual(payload["attempt"], 0)
-        self.assertEqual(len(str(UUID(payload["job_id"]))), 36)
-        self.assertEqual(set(payload), {"type", "website_id", "job_id", "attempt"})
+        self.assertEqual(json.loads(raw), {"type": delivery.NUDGE_TYPE})
 
     def test_two_jobs_get_different_ids(self):
         first = delivery.envelope({"type": "digest"})
@@ -241,18 +243,25 @@ class ClaimOncePerJobTests(unittest.TestCase):
         self.assertEqual(recorder.claimed[0].job_id, seen[0]["job_id"])
         self.assertEqual(recorder.claimed[0].job_type, "ingest")
 
-    def test_an_unknown_type_is_never_claimed(self):
+    def test_an_unknown_type_is_settled_without_running_a_handler(self):
         stop = asyncio.Event()
-        stop.set()
         recorder = _Recorder()
+        # Stop once the message is popped, so the claim/settle path still runs.
         queue = _run_consumer(
-            [_raw_job({"type": "nope"})], {}, stop, seam=lambda *a, **k: recorder
+            [_raw_job({"type": "nope"})],
+            {},
+            stop,
+            seam=lambda *a, **k: recorder,
+            on_pop=stop.set,
         )
 
-        self.assertEqual(recorder.claimed, [])
-        self.assertEqual(recorder.completed, [])
+        # It is claimed so the row can be settled, but no handler ever runs and
+        # nothing counts as a failure: an unknown type is a producer bug, not a
+        # job to retry.
+        self.assertEqual(len(recorder.claimed), 1)
+        self.assertEqual(len(recorder.completed), 1)
         self.assertEqual(recorder.failed, [])
-        self.assertEqual(queue.calls, [])
+        self.assertEqual(len(queue.calls), 1)
 
     def test_a_raising_handler_is_failed_once_and_the_loop_continues(self):
         boom = RuntimeError("crawl exploded")
@@ -420,6 +429,13 @@ class UnchangedFailureCountingTests(unittest.TestCase):
             patch.object(worker, "close_client", AsyncMock(return_value=True)),
             patch.object(worker, "dispose_engine", MagicMock()),
             patch.object(worker, "_JOB_HANDLERS", {"ingest": handler}),
+            patch.object(
+                worker,
+                "SqlDelivery",
+                lambda *a, **k: delivery.NullDelivery(
+                    queue, note_failure=counter
+                ),
+            ),
         ):
             asyncio.run(worker.worker(stop=stop))
 
@@ -430,7 +446,7 @@ class AcknowledgementListTests(unittest.TestCase):
     """The consumer scenarios above, driven through the second implementation.
 
     Every case here goes through `_run_consumer`, which patches exactly one name
-    the loop already reads (`worker.NullDelivery`); no handler, loop line or
+    the loop already reads (`worker.SqlDelivery`); no handler, loop line or
     module under `src/` knows this class exists.
     """
 
@@ -496,14 +512,19 @@ class AcknowledgementListTests(unittest.TestCase):
         failed = ack.nacked[0][0]
         self.assertEqual(ack.attempts[failed.job_id], 1)
 
-    def test_an_unknown_type_is_never_claimed(self):
+    def test_an_unknown_type_is_settled_without_running_a_handler(self):
         stop = asyncio.Event()
-        stop.set()
         ack, seam = self._ack_seam()
-        _run_consumer([_raw_job({"type": "nope"})], {}, stop, seam=seam)
+        _run_consumer(
+            [_raw_job({"type": "nope"})],
+            {},
+            stop,
+            seam=seam,
+            on_pop=stop.set,
+        )
 
-        self.assertEqual(ack.claimed, [])
-        self.assertEqual(ack.acked, [])
+        self.assertEqual(len(ack.claimed), 1)
+        self.assertEqual(len(ack.acked), 1)
         self.assertEqual(ack.nacked, [])
 
     def test_a_redelivery_of_a_failed_job_is_claimed_at_the_next_attempt(self):

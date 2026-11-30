@@ -22,7 +22,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from site_gpt.app.core.logging import log_exception
-from site_gpt.app.services.delivery import envelope
+from site_gpt.app.db.session import SessionLocal
+from site_gpt.app.services import job_queue
+from site_gpt.app.services.delivery import NUDGE_TYPE
 
 import redis.asyncio as aioredis
 
@@ -177,14 +179,39 @@ async def durability() -> dict[str, Any]:
     return report
 
 
-async def enqueue_job(data: dict):
-    """Push one job, stamped with its delivery envelope (V6-20).
+def enqueue_row(payload: dict) -> bool:
+    """Write the durable row for a producer payload; True when it was created.
 
-    `delivery.envelope` adds `job_id` and `attempt` and changes nothing else: the
-    producer's own fields and the top-level `type` reach the consumer exactly as
-    they were, so this contract stays additive (`tests/test_redis_helpers.py`).
+    The row is the job (D9 = C): its `type` plus the payload's natural key is what
+    the partial unique index suppresses on, and its id and attempt number are the
+    identity the consumer reports. False means a live row for that key already
+    owns the work and this producer tick wrote nothing.
     """
-    await redis_client.lpush(QUEUE_KEY, json.dumps(envelope(data)))  # type: ignore
+    job_type = str(payload.get("type") or "").strip()
+    key = job_queue.natural_key_for(payload)
+    db = SessionLocal()
+    try:
+        return job_queue.enqueue(db, job_type, key, payload).created
+    finally:
+        db.close()
+
+
+async def enqueue_job(data: dict):
+    """Write one job row, then push the wake-up nudge (V6-20, D9 = C).
+
+    The row is the job and the nudge is only a latency hint: a suppressed enqueue
+    (a live row already owns the key) pushes nothing, and a lost or failed nudge
+    costs one poll because the consumer claims from the table. `queue:jobs`
+    therefore no longer has to survive as the only copy of pending work.
+    """
+    if not enqueue_row(dict(data)):
+        return
+    try:
+        await redis_client.lpush(  # type: ignore[attr-defined]
+            QUEUE_KEY, json.dumps({"type": NUDGE_TYPE})
+        )
+    except Exception as e:  # noqa: BLE001 - the row is durable; the nudge is not
+        log_exception("queue.nudge_failed", e, level=logging.WARNING)
 
 
 async def publish_event(channel: str, payload: dict | str) -> bool:

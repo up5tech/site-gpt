@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import time
 from datetime import datetime, timedelta, UTC
 from uuid import UUID
@@ -12,8 +13,17 @@ from site_gpt.app.services.ingest import ingest_document, ingest_extra_document
 from site_gpt.app.services.ingest_claim import STUCK_INGEST_AFTER, claim_ingest
 from site_gpt.app.services.sitemap import add_missing_pages
 from site_gpt.app.services.parse import extract_text_from_file
-from site_gpt.app.services.redis import close_client, redis_client, enqueue_job
-from site_gpt.app.services.delivery import NullDelivery, claim_of, envelope
+from site_gpt.app.services.redis import (
+    QUEUE_KEY,
+    close_client,
+    redis_client,
+    enqueue_job,
+)
+from site_gpt.app.services.delivery import (
+    SqlDelivery,
+    envelope,
+    is_legacy_payload,
+)
 from site_gpt.app.core.config import (
     CRAWL_REFRESH_HOURS,
     DELIVERY_CHECK_SECONDS,
@@ -33,6 +43,7 @@ from site_gpt.app.services import (
     company_settings,
     digest,
     insights,
+    job_queue,
     retention,
     topics,
 )
@@ -166,6 +177,7 @@ def start_background_loops() -> list[asyncio.Task]:
         coros.append(digest_loop())
     coros.extend(
         [
+            reaper_loop(),  # expired leases back to queued
             delivery_loop(),  # outbound integration retries, always on
             retention_loop(),  # daily purge for companies with a policy
             topic_loop(),  # clustering for companies that opted in
@@ -181,6 +193,7 @@ def _running_loops() -> list[str]:
     names = [
         "queue",
         "scheduler",
+        "reaper",
         "delivery",
         "retention",
         "topics",
@@ -248,21 +261,111 @@ async def _stop_background_loops(tasks: list[asyncio.Task]) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def worker(stop: asyncio.Event | None = None):
-    """Consume the queue until `stop` is set, then leave cleanly.
+#: How often a running handler renews its lease (D9 §8.3). A third of the
+#: 30-minute lease leaves room for two more renewals before a reaper may take it.
+LEASE_RENEW_SECONDS = max(1.0, job_queue.CLAIM_LEASE.total_seconds() / 3)
 
-    `stop` is the graceful-shutdown signal (see `install_stop_handlers`). A job
-    that was already popped is always run to completion: `BRPOP` removed it from
-    the list and nothing else would execute it, so stopping between jobs and
-    stopping mid-job are deliberately different.
+#: How often expired leases are returned to `queued`. Short next to the lease, so
+#: a dead process's job becomes available again within a minute of being reapable.
+REAPER_INTERVAL_SECONDS = 60.0
+
+#: Pause after a Redis/claim error before trying again, so an outage is retried
+#: at a steady rate instead of a hot loop.
+ERROR_RETRY_SECONDS = 2.0
+
+
+def worker_identity() -> str:
+    """This process's lease owner, unique among workers on the deployment."""
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _message_payload(raw) -> dict | None:
+    """The JSON object a nudge or legacy message carries; None if unreadable."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError) as e:
+        log_exception("worker.queue.unreadable", e, level=logging.WARNING)
+        return None
+    if not isinstance(data, dict):
+        log_event("worker.queue.unreadable", level=logging.WARNING)
+        return None
+    # A legacy/hand-pushed payload has no envelope; give it one so the events
+    # about it carry an id (the durable row gets its own identity in the table).
+    return envelope(data)
+
+
+async def _renew_lease_while(
+    job_id: str, owner: str, done: asyncio.Event
+) -> None:
+    """Keep a running job's lease alive until `done` is set.
+
+    The interactive budget (8 h 36 m) and the periodic one (2 h 16 m) both outlive
+    the 30-minute lease, so a long handler must renew it or the reaper would hand
+    the row to a second worker while the first is still working. A lapsed lease
+    ends the renewal and warns; the handler keeps running, and its late
+    completion/failure is refused by the owner guard.
+    """
+    while True:
+        try:
+            await asyncio.wait_for(done.wait(), timeout=LEASE_RENEW_SECONDS)
+            return
+        except asyncio.TimeoutError:
+            pass
+        db = SessionLocal()
+        try:
+            renewed = job_queue.renew_lease(db, job_id, owner=owner)
+        except Exception as e:
+            log_exception(
+                "worker.lease_renew_failed", e, level=logging.WARNING, job_id=job_id
+            )
+        else:
+            if renewed is None:
+                log_event(
+                    "worker.lease_lost", level=logging.WARNING, job_id=job_id
+                )
+                return
+        finally:
+            db.close()
+
+
+async def reaper_loop():
+    """Return expired leases to `queued` so a dead worker's job is retried."""
+    while True:
+        await asyncio.sleep(REAPER_INTERVAL_SECONDS)
+        db = SessionLocal()
+        try:
+            reaped = job_queue.reap_expired(db)
+        except Exception as e:
+            log_exception("worker.reaper_failed", e)
+        else:
+            if reaped:
+                log_event("worker.jobs.reaped", count=reaped)
+        finally:
+            db.close()
+
+
+async def worker(stop: asyncio.Event | None = None):
+    """Consume jobs until `stop` is set, then leave cleanly.
+
+    The row is the job: `queue:jobs` carries only a wake-up nudge (or a legacy
+    payload from before the cutover, which `SqlDelivery.claim` drains into a row).
+    The loop wakes on a nudge, or on the pop timeout when no nudge arrives, and
+    claims the next due row — so a lost nudge costs one poll, not the job. A job
+    already running is finished before the process leaves; its lease is renewed
+    while it runs, so a slow handler is not reaped under it.
     """
     stop = stop or asyncio.Event()
     configure_logging()
     log_event("worker.started")
-    # V6-20: the delivery seam. `NullDelivery` records nothing and re-queues
-    # nothing, which is today's behaviour; the mechanism D9 chooses replaces this
-    # one constructor argument and leaves the loop and every handler alone.
-    delivery = NullDelivery(redis_client, note_failure=note_job_failure)
+    # V6-20: D9's durable record behind the seam. Every producer writes the row
+    # first and then nudges; the claim here is the only place a job is taken, and
+    # the lease owner is this process.
+    delivery = SqlDelivery(
+        SessionLocal,
+        owner=worker_identity(),
+        client=redis_client,
+        note_failure=note_job_failure,
+    )
     # Pick up ingests orphaned by a previous process before consuming jobs.
     try:
         await requeue_stuck_ingests()
@@ -274,71 +377,102 @@ async def worker(stop: asyncio.Event | None = None):
     tasks = start_background_loops()
     try:
         while not stop.is_set():
+            data = None
             try:
-                # A bounded pop, not `0`: the timeout is what lets this loop see
-                # `stop` while it is idle, and a pushed job still wakes it at once.
+                # A bounded pop, not `0`: a nudge wakes the loop at once, and the
+                # timeout is when it polls the table instead. A Redis outage is a
+                # latency cost, not a delivery one.
                 item = await redis_client.brpop(  # type: ignore[attr-defined]
-                    "queue:jobs", timeout=WORKER_QUEUE_POP_TIMEOUT_SECONDS
+                    QUEUE_KEY, timeout=WORKER_QUEUE_POP_TIMEOUT_SECONDS
                 )
             except Exception as e:
                 log_exception("worker.queue.read_failed", e)
-                await asyncio.sleep(2)
+                await asyncio.sleep(ERROR_RETRY_SECONDS)
+                item = None
+            if item is not None:
+                # V6-21: the pop time is what makes "work is no longer being taken
+                # off the queue" readable while the nudge list still has entries.
+                await note_queue_pop(redis_client)
+                data = _message_payload(item[1])
+
+            try:
+                claim = await delivery.claim(data)
+            except Exception as e:
+                log_exception("worker.claim_failed", e)
+                # A popped legacy payload is the only copy of its job: if the
+                # drain or the claim failed, put the raw message back before the
+                # pop is forgotten. A nudge needs no re-push — its row is already
+                # durable, so the next poll finds it.
+                if item is not None and is_legacy_payload(data):
+                    try:
+                        await redis_client.lpush(  # type: ignore[attr-defined]
+                            QUEUE_KEY, item[1]
+                        )
+                    except Exception as requeue_error:
+                        log_exception("worker.job.requeue_failed", requeue_error)
+                    else:
+                        log_event(
+                            "worker.job.requeued",
+                            level=logging.WARNING,
+                            job_type=(data or {}).get("type"),
+                        )
+                await asyncio.sleep(ERROR_RETRY_SECONDS)
                 continue
-            if item is None:
+            if claim is None:
                 continue
 
-            _, job = item
-
-            # V6-21: a queue that is no longer being drained is the alert; the pop
-            # time is what makes "backlog age" readable from a Redis list.
-            await note_queue_pop(redis_client)
-
-            # V6-20: a job pushed before the seam (or by hand with `redis-cli`)
-            # carries no envelope, so it is normalised here — same fields, plus
-            # the id and attempt number the seam needs.
-            data = envelope(json.loads(job))
-            job_type = data.get("type")
-            # V6-20: the envelope's identity goes on every event about this job, so
-            # the pop, a skip and a failure can be followed as one job instead of by
-            # time. It is a label on the events that already existed — no new event,
-            # no counter, and nothing about where delivery state lives.
-            identity = claim_of(data)
+            payload = dict(
+                claim.payload if claim.payload is not None else (data or {})
+            )
             # One correlation id per job: its handler's events and any failure share
             # it, so a support report resolves to one job without guessing by time.
-            with bind_request_id() as job_request_id:
+            with bind_request_id():
                 log_event(
                     "worker.job.received",
-                    job_type=job_type,
-                    job_id=identity.job_id,
-                    attempt=identity.attempt,
+                    job_type=claim.job_type,
+                    job_id=claim.job_id,
+                    attempt=claim.attempt,
                 )
-                handler = _JOB_HANDLERS.get(str(job_type))
+                handler = _JOB_HANDLERS.get(str(claim.job_type))
                 if handler is None:
+                    # A row whose type nothing handles is settled, not retried: it
+                    # is a producer bug, and the warning is its only trace.
                     log_event(
                         "worker.job.unknown",
                         level=logging.WARNING,
-                        job_type=job_type,
-                        job_id=identity.job_id,
-                        attempt=identity.attempt,
+                        job_type=claim.job_type,
+                        job_id=claim.job_id,
+                        attempt=claim.attempt,
                     )
+                    try:
+                        await delivery.complete(claim)
+                    except Exception as e:
+                        log_exception("worker.complete_failed", e)
                     continue
-                # V6-20: the single delivery call site. `claim` is where a
-                # mechanism records the attempt (and returns None when it has
-                # already settled this job); `complete`/`fail` are its two
-                # outcomes. `NullDelivery` makes both of them today's behaviour.
-                claim = await delivery.claim(data)
-                if claim is None:
-                    continue
+                renewed = asyncio.Event()
+                renewer = None
+                if getattr(delivery, "owner", None):
+                    renewer = asyncio.create_task(
+                        _renew_lease_while(claim.job_id, delivery.owner, renewed)
+                    )
                 try:
-                    await handler(data)
+                    await handler(payload)
                 except Exception as e:
-                    # The handler owns its claims and rows; this loop does not retry,
-                    # so the failure must be visible as one structured event and in
-                    # the repeated-failure counter V6-21 alerts on — which is what
-                    # `fail` does under `NullDelivery`.
-                    await delivery.fail(claim, e)
+                    # The mechanism decides retry or dead; `fail` is also the one
+                    # place the failure event and the V6-21 counter are written.
+                    try:
+                        await delivery.fail(claim, e)
+                    except Exception as failure_error:
+                        log_exception("worker.fail_record_failed", failure_error)
                 else:
-                    await delivery.complete(claim)
+                    try:
+                        await delivery.complete(claim)
+                    except Exception as e:
+                        log_exception("worker.complete_failed", e)
+                finally:
+                    renewed.set()
+                    if renewer is not None:
+                        await asyncio.gather(renewer, return_exceptions=True)
     finally:
         # V6-23: give the process's pooled resources back and say so. The
         # heartbeat is deliberately left to expire: a planned stop and a crash

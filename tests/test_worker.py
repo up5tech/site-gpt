@@ -441,15 +441,16 @@ class BackgroundLoopRetentionTests(unittest.TestCase):
     def test_every_scheduler_task_is_held_until_it_finishes(self):
         tasks = self._start_then_cancel()
 
-        # the heartbeat plus the six always-on loops; the digest loop is opt-in
-        self.assertEqual(len(tasks), 7)
+        # the heartbeat plus the seven always-on loops; the digest loop is
+        # opt-in (the reaper joined them in V6-20 stage 3)
+        self.assertEqual(len(tasks), 8)
         self.assertEqual(worker._background_tasks, set())
 
     def test_the_digest_loop_is_added_when_enabled(self):
         with patch.object(worker, "DIGEST_ENABLED", True):
             tasks = self._start_then_cancel()
 
-        self.assertEqual(len(tasks), 8)
+        self.assertEqual(len(tasks), 9)
 
     def test_the_worker_starts_the_kept_loops_and_cancels_them_on_the_way_out(self):
         # V6-23: leaving `worker()` — a stop event or a cancellation — must not

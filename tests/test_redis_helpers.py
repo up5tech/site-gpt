@@ -6,7 +6,13 @@ import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from site_gpt.app import models
 from site_gpt.app.services import redis as redis_mod
+from site_gpt.app.services.delivery import NUDGE_TYPE
 
 
 class ImportTests(unittest.TestCase):
@@ -45,22 +51,72 @@ class PingTests(unittest.TestCase):
 
 
 class EnqueueTests(unittest.TestCase):
-    def test_enqueue_payload_is_additive(self):
-        # V6-20's envelope adds `job_id`/`attempt` and changes nothing else: the
-        # producer's fields and the top-level `type` reach `queue:jobs` verbatim,
-        # which is what every handler and the gate's redis-cli recipes read.
+    def _sqlite(self):
+        engine = create_engine(
+            "sqlite+pysqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        models.JobQueue.__table__.create(engine)
+        session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        self.addCleanup(engine.dispose)
+        return session
+
+    def test_enqueue_writes_the_row_then_pushes_only_a_nudge(self):
+        # V6-20 stage 3: the row is the job, `queue:jobs` only wakes the loop.
         fake = MagicMock()
         fake.lpush = AsyncMock()
-        with patch.object(redis_mod, "redis_client", fake):
+        with patch.object(redis_mod, "redis_client", fake), patch.object(
+            redis_mod, "enqueue_row", return_value=True
+        ) as write_row:
             asyncio.run(redis_mod.enqueue_job({"type": "ingest", "website_id": "w1"}))
+
+        write_row.assert_called_once_with({"type": "ingest", "website_id": "w1"})
         fake.lpush.assert_awaited_once()
         key, payload = fake.lpush.call_args.args
         self.assertEqual(key, "queue:jobs")
-        body = json.loads(payload)
-        self.assertEqual(body["type"], "ingest")
-        self.assertEqual(body["website_id"], "w1")
-        self.assertEqual(body["attempt"], 0)
-        self.assertEqual(set(body), {"type", "website_id", "job_id", "attempt"})
+        self.assertEqual(json.loads(payload), {"type": NUDGE_TYPE})
+
+    def test_a_suppressed_enqueue_pushes_no_nudge(self):
+        fake = MagicMock()
+        fake.lpush = AsyncMock()
+        with patch.object(redis_mod, "redis_client", fake), patch.object(
+            redis_mod, "enqueue_row", return_value=False
+        ):
+            asyncio.run(redis_mod.enqueue_job({"type": "ingest", "website_id": "w1"}))
+
+        fake.lpush.assert_not_awaited()
+
+    def test_a_failed_nudge_does_not_fail_the_enqueue(self):
+        fake = MagicMock()
+        fake.lpush = AsyncMock(side_effect=ConnectionError("redis down"))
+        with patch.object(redis_mod, "redis_client", fake), patch.object(
+            redis_mod, "enqueue_row", return_value=True
+        ):
+            # The row is durable; the nudge is only a latency hint.
+            asyncio.run(redis_mod.enqueue_job({"type": "ingest", "website_id": "w1"}))
+
+        fake.lpush.assert_awaited_once()
+
+    def test_enqueue_row_writes_a_keyed_row_and_suppresses_a_live_one(self):
+        session = self._sqlite()
+        with patch.object(redis_mod, "SessionLocal", session):
+            self.assertTrue(
+                redis_mod.enqueue_row({"type": "ingest", "website_id": "w1"})
+            )
+            self.assertFalse(
+                redis_mod.enqueue_row({"type": "ingest", "website_id": "w1"})
+            )
+
+        db = session()
+        try:
+            row = db.query(models.JobQueue).one()
+            self.assertEqual(row.type, "ingest")
+            self.assertEqual(row.natural_key, "website:w1")
+            self.assertEqual(row.state, "queued")
+            self.assertEqual(row.attempt, 0)
+        finally:
+            db.close()
 
 
 class PublishSubscribeTests(unittest.TestCase):

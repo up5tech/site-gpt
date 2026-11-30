@@ -7,10 +7,10 @@ conflicts with a **live** row for the same `(type, natural_key)` — `queued`,
 `processing` or `dead` — so a tick that lands inside a retry cycle writes
 nothing and counts once (D9 §8.4); settled rows do not block the next job.
 
-This module is storage and transitions only. It is not wired into the worker or
-any producer yet: `enqueue_job` still pushes to Redis and the consumer still
-`BRPOP`s. The seams the worker will use are `claim_next`, `renew_lease`,
-`complete` and `fail`; the reaper is `reap_expired`.
+This module is storage and transitions only. It is wired into the worker and
+every producer: `enqueue_job` writes the row first and then pushes a wake-up
+nudge. The seams the worker uses are `claim_next`, `renew_lease`, `complete` and
+`fail`; the reaper is `reap_expired`.
 
 Times are injected (`now=`), so the retry and lease arithmetic is testable
 without waiting; the defaults are the wall clock in UTC.
@@ -23,10 +23,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import or_, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from site_gpt.app import models
@@ -95,6 +96,37 @@ def profile_for(job_type: str) -> RetryProfile:
     return _PROFILES_BY_TYPE.get(job_type, PERIODIC_PROFILE)
 
 
+def _required(payload: Mapping[str, Any], field: str) -> str:
+    value = str(payload.get(field) or "").strip()
+    if not value:
+        raise ValueError(f"{field} is required for a {payload.get('type')!r} job")
+    return value
+
+
+def natural_key_for(payload: Mapping[str, Any]) -> str:
+    """The producer's dedupe key for a payload (D9 §8.4), or ValueError.
+
+    One key per type: the website for the two crawl types, the company for the
+    company-wide periodic types, and company + period for the two weekly ones.
+    The encoding is additive across types, so the single partial unique index
+    covers all six without a nullable-column tuple. A payload missing the ids its
+    type needs has no key; the consumer falls back to an ad-hoc one for a hand
+    push, and a producer's own call propagates the error instead of writing a
+    row that can never be suppressed.
+    """
+    job_type = str(payload.get("type") or "").strip()
+    if job_type in {"ingest", "sitemap_scan"}:
+        return f"website:{_required(payload, 'website_id')}"
+    if job_type in {"retention", "insights"}:
+        return f"company:{_required(payload, 'company_id')}"
+    if job_type in {"digest", "topic_clusters"}:
+        return (
+            f"company:{_required(payload, 'company_id')}:"
+            f"{_required(payload, 'period_start')}"
+        )
+    raise ValueError(f"no natural key for job type {job_type!r}")
+
+
 def backoff_for(profile: RetryProfile, attempt: int) -> timedelta | None:
     """The delay before the next attempt, clamped at the last entry.
 
@@ -132,6 +164,16 @@ def _clock(now: datetime | None) -> datetime:
     return now or datetime.now(UTC)
 
 
+def _job_id(value: Any) -> UUID:
+    """The row id as a UUID, so the bind is portable across dialects.
+
+    A string with dashes is not the representation SQLite stores for a `Uuid`
+    column, so comparing it raw would update nothing there; PostgreSQL accepts
+    either, and the UUID object is what both dialects bind correctly.
+    """
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
 def enqueue(
     db: Session,
     job_type: str,
@@ -164,28 +206,43 @@ def enqueue(
         raise ValueError("max_attempts must be at least 1")
 
     clock = _clock(now)
-    statement = (
-        pg_insert(models.JobQueue)
-        .values(
-            id=uuid4(),
-            type=job_type,
-            natural_key=key,
-            payload=json.dumps(
-                dict(payload or {}), sort_keys=True, separators=(",", ":")
-            ),
-            state=QUEUED,
-            attempt=0,
-            max_attempts=budget,
-            not_before=clock,
-            created_at=clock,
-            updated_at=clock,
-        )
-        .on_conflict_do_nothing(
-            index_elements=["type", "natural_key"],
-            index_where=text(_LIVE_PREDICATE),
-        )
-        .returning(models.JobQueue.id)
+    values = dict(
+        id=uuid4(),
+        type=job_type,
+        natural_key=key,
+        payload=json.dumps(
+            dict(payload or {}), sort_keys=True, separators=(",", ":")
+        ),
+        state=QUEUED,
+        attempt=0,
+        max_attempts=budget,
+        not_before=clock,
+        created_at=clock,
+        updated_at=clock,
     )
+    # PostgreSQL infers the live-state partial index from `index_where`; SQLite
+    # (the ordinary test suite and a local SQLite deployment) has no named
+    # partial-index inference, so a bare `DO NOTHING` is the same rule there.
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        statement = (
+            pg_insert(models.JobQueue)
+            .values(**values)
+            .on_conflict_do_nothing(
+                index_elements=["type", "natural_key"],
+                index_where=text(_LIVE_PREDICATE),
+            )
+            .returning(models.JobQueue.id)
+        )
+    elif dialect == "sqlite":
+        statement = (
+            sqlite_insert(models.JobQueue)
+            .values(**values)
+            .on_conflict_do_nothing()
+            .returning(models.JobQueue.id)
+        )
+    else:
+        raise ValueError(f"unsupported database dialect: {dialect}")
     inserted = db.execute(statement).scalar_one_or_none()
     if inserted is None:
         blocker = (
@@ -278,7 +335,7 @@ def renew_lease(
     changed = (
         db.query(models.JobQueue)
         .filter(
-            models.JobQueue.id == job_id,
+            models.JobQueue.id == _job_id(job_id),
             models.JobQueue.state == PROCESSING,
             models.JobQueue.lease_owner == owner,
         )
@@ -310,7 +367,7 @@ def complete(
     changed = (
         db.query(models.JobQueue)
         .filter(
-            models.JobQueue.id == job_id,
+            models.JobQueue.id == _job_id(job_id),
             models.JobQueue.state == PROCESSING,
             models.JobQueue.lease_owner == owner,
         )
@@ -354,7 +411,7 @@ def fail(
     row = (
         db.query(models.JobQueue)
         .filter(
-            models.JobQueue.id == job_id,
+            models.JobQueue.id == _job_id(job_id),
             models.JobQueue.state == PROCESSING,
             models.JobQueue.lease_owner == owner,
         )

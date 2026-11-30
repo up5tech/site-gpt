@@ -25,6 +25,7 @@ from site_gpt.app import main as main_module
 from site_gpt.app import worker as worker_module
 from site_gpt.app.db import session as session_module
 from site_gpt.app.services import redis as redis_module
+from site_gpt.app.services.delivery import NullDelivery
 
 
 class ApiShutdownTests(unittest.TestCase):
@@ -157,6 +158,13 @@ class WorkerLifecycleTests(unittest.TestCase):
                 worker_module, "dispose_engine", MagicMock(return_value=True)
             ),
             patch.object(worker_module, "_JOB_HANDLERS", handlers),
+            patch.object(
+                worker_module,
+                "SqlDelivery",
+                lambda *a, **k: NullDelivery(
+                    k.get("client"), note_failure=k["note_failure"]
+                ),
+            ),
         ]
         if sleep is not None:
             patches.append(patch.object(worker_module.asyncio, "sleep", sleep))
