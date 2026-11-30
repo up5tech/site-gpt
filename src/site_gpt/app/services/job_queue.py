@@ -10,7 +10,8 @@ nothing and counts once (D9 §8.4); settled rows do not block the next job.
 This module is storage and transitions only. It is wired into the worker and
 every producer: `enqueue_job` writes the row first and then pushes a wake-up
 nudge. The seams the worker uses are `claim_next`, `renew_lease`, `complete` and
-`fail`; the reaper is `reap_expired`.
+`fail`; the reaper is `reap_expired`, and `replay` is the operator's one way
+back out of `dead` (D9 §8.6), reached through `scripts/jobs.py`.
 
 Times are injected (`now=`), so the retry and lease arithmetic is testable
 without waiting; the defaults are the wall clock in UTC.
@@ -32,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from site_gpt.app import models
 from site_gpt.app.core.logging import scrub_text
+from site_gpt.app.services import platform
 
 #: The row states. `done` is settled; the other three keep their key.
 QUEUED = "queued"
@@ -50,6 +52,10 @@ CLAIM_LEASE = timedelta(minutes=30)
 
 #: `last_error` keeps the failure class, not an unbounded provider payload.
 MAX_ERROR_CHARS = 500
+
+#: One audit action per replay (D9 §8.6), written through the existing writer.
+REPLAY_ACTION = "job.replay"
+
 
 
 @dataclass(frozen=True)
@@ -149,6 +155,27 @@ class EnqueueResult:
     @property
     def created(self) -> bool:
         return self.job is not None
+
+
+class ReplayRefused(Exception):
+    """The row exists but is not `dead`, so a replay cannot grant it a budget."""
+
+    def __init__(self, job_id: Any, state: str) -> None:
+        super().__init__(f"job {job_id} is {state!r}, not {DEAD!r}")
+        self.job_id = job_id
+        self.state = state
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    """What a replay changed, so the operator line and the tests can read it."""
+
+    job: models.JobQueue
+    previous_state: str
+    attempt: int
+    max_attempts_before: int
+    max_attempts_after: int
+    audit: models.PlatformAuditLog
 
 
 @dataclass(frozen=True)
@@ -447,6 +474,86 @@ def fail(
         )
     db.commit()
     return result
+
+
+def replay(
+    db: Session,
+    job_id: Any,
+    *,
+    actor_label: str,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> ReplayResult:
+    """Re-arm one `dead` row with a fresh budget (D9 §8.6).
+
+    A replay **grants a budget; it does not zero the counter.** `attempt` stays,
+    because it rides in the delivery envelope and the gate pairs `job_id`,
+    `attempt` and `job_type` across the received and failed events, and because
+    a zeroed counter would erase how hard that key has been tried. `max_attempts`
+    becomes `attempt + the profile's attempt count`, so a row replayed at its
+    limit gets the profile's backoff table again instead of one try and an
+    immediate second death. `backoff_for` clamps at the last entry, so the fifth
+    periodic attempt waits 2 h again rather than reading past the table.
+
+    The row goes to `queued` with `not_before = now`: the first replayed attempt
+    is immediate, because the operator has just fixed the cause, and every later
+    one follows the table. `last_error` is kept as the record of why it stopped.
+
+    One `platform_audit_logs` row records the actor and the transition in the
+    same transaction, so two grants read as two grants. Only a `dead` row can be
+    replayed (`ReplayRefused`); a missing row is a `LookupError`. The row is
+    locked for the update, so two operators replaying at once cannot grant twice.
+    """
+    if not str(actor_label or "").strip():
+        raise ValueError("actor_label is required")
+    clock = _clock(now)
+    row = (
+        db.query(models.JobQueue)
+        .filter(models.JobQueue.id == _job_id(job_id))
+        .with_for_update()
+        .one_or_none()
+    )
+    if row is None:
+        raise LookupError(f"no job {job_id}")
+    if row.state != DEAD:
+        raise ReplayRefused(job_id, row.state)
+
+    profile = profile_for(row.type)
+    attempt = int(row.attempt or 0)
+    ceiling_before = int(row.max_attempts or profile.max_attempts)
+    row.max_attempts = attempt + profile.max_attempts
+    row.state = QUEUED
+    row.not_before = clock
+    row.finished_at = None
+    row.lease_owner = None
+    row.lease_expires_at = None
+    row.updated_at = clock
+    audit = platform.record_audit(
+        db,
+        action=REPLAY_ACTION,
+        target_type="job_queue",
+        target_id=str(row.id),
+        actor_label=str(actor_label).strip(),
+        detail={
+            "job_type": row.type,
+            "natural_key": row.natural_key,
+            "previous_state": DEAD,
+            "attempt": attempt,
+            "max_attempts_before": ceiling_before,
+            "max_attempts_after": row.max_attempts,
+        },
+        commit=False,
+    )
+    if commit:
+        db.commit()
+    return ReplayResult(
+        job=row,
+        previous_state=DEAD,
+        attempt=attempt,
+        max_attempts_before=ceiling_before,
+        max_attempts_after=row.max_attempts,
+        audit=audit,
+    )
 
 
 def reap_expired(
