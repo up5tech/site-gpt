@@ -2,14 +2,56 @@
 
 | | |
 |---|---|
-| Status | **Evidence for V6-20, plus its mechanism-neutral seam.** V6-20 has not started and **D9's record is [Recorded decision D9](preflight-v6.md#recorded-decision-d9)**: this records what the queue and each handler do today, not what they should do. The defects in findings 1, 8 and 9 were repaired as standalone fixes on the same branch, and the seam section's job envelope and `NullDelivery` — no observable behaviour change — were implemented on 2026-11-26 without deciding anything. Nothing else here is a change or a policy choice. |
-| Snapshot | Readings taken on `feat/v6` at `3a4dbde`, Alembic head `0b22b30bf930` (2026-11-23); findings 1, 8 and 9 were then fixed on the same branch (`e4bdc21`, `ab7cb8a`, `88860c6`) and this document was updated to match. |
-| Queue | `enqueue_job` is `LPUSH queue:jobs` (`services/redis.py:152`); the consumer is `BRPOP queue:jobs` (`worker.py:268`) followed by dispatch. There is **no acknowledgement, visibility timeout, retry counter or dead-letter list**: once `BRPOP` returns, the message exists only in the worker's memory, and a handler exception is caught, printed with a traceback, and the message is gone. `lpush` + `brpop` makes the queue FIFO. |
-| Readings | `worker.py`, `services/redis.py`, `services/ingest_claim.py`, `services/digest.py`, `services/topics.py`, `services/insights.py`, `services/retention.py`, `services/sitemap.py`, `services/mail.py`. The crash column is what those paths imply; no crash was injected. |
+| Status | **Evidence for V6-20, with D9's mechanism implemented through the row-plus-nudge cutover.** D9 chose C ([Recorded decision D9](preflight-v6.md#recorded-decision-d9)): the row is the job and Redis is only a wake-up nudge. `SqlDelivery` became the shipped implementation on 2026-11-30; the cutover, polling, lease renewal, reaper and unknown-type settling are recorded in the current-implementation section below. The matrix, rehearsal and runbook are the pre-cutover evidence (2026-11-23/26/27), kept for the record; where they disagree with the current section, the current section wins. **V6-20 stays unticked** pending the seven-scenario matrix, dead-row visibility and the replay CLI. |
+| Snapshot | Pre-cutover readings were taken on `feat/v6` at `3a4dbde`, Alembic head `0b22b30bf930` (2026-11-23); findings 1, 8 and 9 were then fixed on the same branch (`e4bdc21`, `ab7cb8a`, `88860c6`). **Cutover snapshot (2026-11-30):** working tree on `feat/v6` above `fb2bfea`, Alembic head `8f4c2d7a91e6` (M14); suite **82 modules / 1415 tests (14 skipped, 0 failures)**, `node --test tests/*.mjs` **46/46** (unchanged; no JS changed). |
+| Queue | `enqueue_job` writes one `job_queue` row (`enqueue_row` → `job_queue.enqueue`; a live or `dead` row for the same `(type, natural_key)` suppresses the write), then `LPUSH`es only `{"type":"wake"}`. The consumer `BRPOP`s with `WORKER_QUEUE_POP_TIMEOUT_SECONDS`, claims the next due row with `SELECT … FOR UPDATE SKIP LOCKED` under a 30-minute lease, settles it with `complete`/`fail` (retry profile or `dead`), renews the lease every 10 minutes while a handler runs, and a reaper returns expired leases every 60 seconds. A pre-cutover message is drained into a row; a failed drain/claim re-pushes the raw message. `lpush` + `brpop` keeps nudges FIFO, and a lost nudge costs one poll. |
+| Readings | Pre-cutover: `worker.py`, `services/redis.py`, `services/ingest_claim.py`, `services/digest.py`, `services/topics.py`, `services/insights.py`, `services/retention.py`, `services/sitemap.py`, `services/mail.py`; the matrix's crash column is what those paths implied, with no crash injected. Cutover: `worker.py`, `services/delivery.py`, `services/job_queue.py`, `services/redis.py`, `alembic/versions/8f4c2d7a91e6_v6_m14_job_queue.py`, `tests/test_worker_cutover.py`, `tests/test_job_queue.py`. |
+
+## Current implementation — row-plus-nudge cutover (2026-11-30)
+
+The sections below record the pre-cutover queue and the seam built ahead of D9. This section records what replaced them. Where the two disagree, this section is current.
+
+### The row is the job; Redis is the nudge
+
+`enqueue_job` is two steps:
+
+1. `enqueue_row` writes one `job_queue` row through `job_queue.enqueue`, keyed by the job's natural key (`website:<id>`, `company:<id>`, or `company:<id>:<period_start>`). The partial unique index over the live states (`queued`, `processing`, `dead`) makes a producer tick during a live or stopped job a no-op; `enqueue_job` then pushes nothing.
+2. Only when a row was created does it `LPUSH` `{"type":"wake"}` to `queue:jobs`. The nudge carries no job identity or payload. A lost nudge costs one poll (the `BRPOP` timeout), and a failed push is logged (`queue.nudge_failed`) without failing the producer: the row is already durable.
+
+The row carries `type`, `natural_key`, `payload` (ids and parameters only), `state` (`queued`/`processing`/`done`/`dead`), `attempt`, `max_attempts`, `not_before`, `lease_owner`, `lease_expires_at`, `last_error` and `finished_at`. Retry profiles are D9's: `ingest` 6 attempts (1 m/5 m/30 m/2 h/6 h), periodic types 4 (1 m/15 m/2 h), `digest` 1 per period. A `fail` with no retry left parks the row `dead`, and the live-key index keeps the next producer tick from minting a fresh job for that key.
+
+### Polling, claiming and lease renewal
+
+The consumer `BRPOP`s `queue:jobs` with `WORKER_QUEUE_POP_TIMEOUT_SECONDS` and calls `SqlDelivery.claim`:
+
+- A `wake` nudge, or no message on the timeout, claims the oldest due row: `state='queued'`, `not_before <= now`, ordered by `not_before` then `created_at`, with `SELECT … FOR UPDATE SKIP LOCKED`. The claim stamps `processing`, the owner (`<hostname>:<pid>`) and a 30-minute lease. A nudge needs no per-job data; the row supplies it.
+- A message with any other `type` is a pre-cutover payload or a hand push. `claim` first drains it into a row (an ad-hoc key when its ids are missing), then claims the oldest due row — which may be an earlier backlog row, not necessarily the one just drained. That is what keeps `queue:jobs` drained through the cutover.
+- `None` means nothing is due; the loop polls again.
+- If the drain or claim raises, the raw popped message is `LPUSH`ed back to `queue:jobs` before a 2-second retry pause, so a transient database error cannot lose the only copy of a pre-cutover job. Re-pushing is idempotent for a well-formed payload: the natural key suppresses the second drain. A nudge is not re-pushed because its row already exists. If Redis is unavailable for the re-push, the error is logged (`worker.job.requeue_failed`).
+
+While a handler runs, `_renew_lease_while` renews the lease every `CLAIM_LEASE/3` (10 minutes). If `renew_lease` finds the row no longer owned by this process, it logs `worker.lease_lost` and stops; the handler keeps running, and its late completion/failure is refused by the owner guard. `reaper_loop` runs every 60 seconds and returns expired `processing` rows to `queued` (`worker.jobs.reaped`), so a killed worker's in-flight job becomes available again without waiting for its producer's next tick. `complete` moves the row to `done`; `fail` records the error and applies the profile (retry at `not_before`, or `dead`). Both are owner-guarded, so a reaped worker cannot settle a row another worker now holds. `fail` writes the one `worker.job.failed` event and the V6-21 counter; a lost lease does neither.
+
+### Unknown types are settled
+
+A claimed row whose `type` has no `_JOB_HANDLERS` entry logs `worker.job.unknown` with `job_id`, `job_type` and the row's `attempt`, then calls `complete`; it writes no `worker.job.failed` event and does not move the failure counter. A pre-cutover message of an unknown type is drained into a row and marked `done`. The warning is its trace.
+
+### Tests and the recorded run
+
+- `tests/test_job_queue.py` — 14 PostgreSQL cases: enqueue suppression, `SKIP LOCKED` claiming, the three retry profiles, reaping, renewal and terminal state. It skips without `JOB_QUEUE_TEST_DATABASE_URL` and was run **14/14** against a throwaway `pgvector/pgvector:pg16` database.
+- `tests/test_worker_cutover.py` — 8 cases running the real `worker()` and `SqlDelivery` on an in-memory SQLite job table: a row with no message (lost nudge), a nudge, a legacy drain, a failed drain and a failed claim re-pushing the raw message, a handler failure left as a retry, renewal while a handler sleeps, and the reaper loop.
+- `tests/test_worker_delivery.py` keeps the seam/consumer contract on `NullDelivery` (the harness stubs `worker.SqlDelivery`); `tests/test_redis_helpers.py` pins row-first enqueue, suppression, the nudge payload, a failed nudge and the SQLite row/natural key.
+
+Recorded 2026-11-30 on the `feat/v6` working tree above `fb2bfea`, Alembic head `8f4c2d7a91e6` (M14): **82 Python test modules / 1415 tests (14 skipped, 0 failures)**, `node --test tests/*.mjs` **46/46**, `python3 scripts/check_v6_doc_links.py` **OK**. The 14 skips are the PostgreSQL-only job-queue module; its separate run was 14/14. No live Redis or production database was used: the cutover tests use a fake Redis surface and SQLite.
+
+### What remains open
+
+V6-20 stays unticked. D9's evidence still needs the seven-scenario matrix per job type on disposable infrastructure and the replay transition: the operator CLI that writes one `platform_audit_logs` row, keeps `attempt`, raises `max_attempts` by one profile, clamps the delay and returns a `dead` row to `queued` with `not_before = now`. That CLI is not implemented here, and `GET /api/ops/status` does not yet expose `job_queue` state. The handler-side windows — `digest` duplicate/partial send, `sitemap_scan` diff-then-enqueue and `ingest` redelivery — are unchanged. The pre-cutover sections below remain the evidence for those windows.
 
 ## Matrix
 
-| Job (payload) | Producer | Re-arm path | Idempotency key | Destructive side effect | A crash between `BRPOP` and commit loses |
+> This matrix is the pre-cutover snapshot. Its last column is history: a claimed `job_queue` row now survives a crash (lease + reaper), and the consumer re-pushes a pre-cutover message whose claim/drain failed. The handler-side windows in the cells still apply.
+
+| Job (payload) | Producer | Re-arm path | Idempotency key | Destructive side effect | A crash between `BRPOP` and commit lost (pre-cutover) |
 |---|---|---|---|---|---|
 | **`ingest`** (`website_id`) | `POST /api/ingest` and `/api/v1/ingest` after `claim_ingest`; `handle_sitemap_scan`; `scheduler_loop` re-crawl (`CRAWL_REFRESH_HOURS`); `requeue_stuck_ingests` at startup and on each scheduler tick. | `websites.ingest_status` + `updated_at`. `claim_ingest` takes over a `processing` row older than `STUCK_INGEST_AFTER` (6 h); `recover_stuck_ingests` flips it to `failed` and re-enqueues. | The website row's atomic claim (`UPDATE … WHERE not processing OR older than 6 h`), taken by the **producers**; the crawl itself upserts `documents` by `(website_id, url)` and replaces chunks. The consumer never re-reads the claim, so a re-delivered job re-crawls instead of being refused. | Deletes `documents` whose URL the crawl no longer lists (only when the crawl returned something), deletes embeddings of an extra document that has no usable text, and cascades embeddings of removed documents. | The message. The row is already `processing`, so the website looks busy until the 6 h stale window, then `recover_stuck_ingests` re-queues it. Per-document commits mean a crash leaves **partially refreshed** knowledge until that retry. |
 | **`digest`** (`company_id`, `period_start`, `period_end`) | `digest_loop` → `enqueue_due_digests` (`DIGEST_ENABLED`, company `digest_enabled`, matching `digest_hour`, `period_settled` false). Also queued after the `topic_clusters` job for the same week, so the digest reads completed clusters. | A `digest_log` row per `(company_id, period_start)`. `claim_period` creates it before the email; once it is older than `DIGEST_CHECK_SECONDS` it no longer settles the period, so the scheduler queues it again in the company's `digest_hour` and the job takes the claim over; a claim is deleted when the period is empty, has no recipients, or **every** send failed. | Unique `digest_log (company_id, period_start)` + `sent_at`: only one worker can stamp a period. | Sends email (external), writes `digest.generated` integration event, and deletes its own claim row on the empty/no-recipient/all-failed paths. | The message, but the claim is what matters: crash **before** the claim commits → nothing happened, `period_settled` is false and the next send hour queues it again. Crash **after the mail server accepted but before `sent_at` commits** → the period is re-sent once its claim is stale and the scheduler next queues it, i.e. at the following send hour, up to a day later (**duplicate email**). Crash after a partial send (`sent > 0` already stamped) → the failed recipients are never retried. |
@@ -20,20 +62,26 @@
 
 ## Findings that belong to V6-20
 
+> Findings 2, 6, 7 and 10 describe the queue before the cutover. The `job_queue` row, retry profiles and live-key suppression now close the queue-level part; findings 1, 8 and 9 remain the standalone fixes recorded below. The handler windows in findings 3–5 are unchanged.
+
 1. **The retention scheduler enqueued nothing — found and fixed.** `worker.enqueue_due_retention` (`worker.py:506`) called `enqueue_job({...})` without `await`, and `enqueue_job` is a coroutine (`services/redis.py:152`): the call produced a never-awaited coroutine, pushed nothing, and `retention_loop` still logged `retention purge queued for N companies` from the returned id list. A company's retention policy was therefore enforced only by a hand-queued job or the privacy purge endpoint. No test or gate covered the producer. **Fixed on `feat/v6` as a standalone bug fix:** the call now awaits, and `EnqueueDueRetentionTests` in `tests/test_worker.py` proves an opted-in company is enqueued with the right payload and a zero-day policy queues nothing. This is a defect repair, not a V6-20 start — the queue contract, retry policy and D9 are untouched.
-2. **No delivery guarantee exists at the queue level.** Every type relies on its own record or its loop's next tick. `ingest` is the only type with an explicit stale claim (6 h) and startup recovery; `digest`, `topic_clusters` and `insights` use 30 min / `DIGEST_CHECK_SECONDS` claim windows; `retention` and `sitemap_scan` have no claim row at all.
+2. **No delivery guarantee existed at the queue level before the cutover.** Every type relies on its own record or its loop's next tick. `ingest` is the only type with an explicit stale claim (6 h) and startup recovery; `digest`, `topic_clusters` and `insights` use 30 min / `DIGEST_CHECK_SECONDS` claim windows; `retention` and `sitemap_scan` have no claim row at all.
 3. **Duplicate external sends are possible for `digest`.** `sent_at` is stamped only after every recipient has been attempted, so a crash between "mail server accepted" and that commit re-sends the period. A partial send (`sent > 0`) stamps the period and never retries the failed recipients.
 4. **Duplicate provider spend is possible for `topic_clusters` and `insights`** after a crash: their claims prevent concurrent runs, not a second run after the stale window.
 5. **A `sitemap_scan` crash can leave knowledge stale until the refresh schedule**, because the page diff commits before the ingest is enqueued and a repeat scan sees no change to act on. A crash that lands after `claim_ingest` committed but before the enqueue is the milder case: the website row is stranded in `processing`, so `recover_stuck_ingests` re-enqueues it at the 6 h window.
-6. **A deterministic failure repeats every interval** for `digest`, `topic_clusters` and `insights`, because their loops re-queue on a timer with no attempt counter. Nothing bounds the number of repeats; only the claim windows bound concurrency.
+6. **A deterministic failure repeated every interval before the cutover** for `digest`, `topic_clusters` and `insights`, because their loops re-queue on a timer with no attempt counter. Nothing bounds the number of repeats; only the claim windows bound concurrency.
 7. Everything above is observed on the current code; none of it is a behaviour change, a policy choice or a D9 decision.
 8. **The scheduler loops held no reference to their own tasks — found and fixed.** `worker()` started its seven loops with bare `asyncio.create_task(...)` calls and kept none of the tasks; the event loop stores tasks weakly, so a loop that is still running can in principle be garbage-collected and its timer then stops silently. `start_background_loops()` now starts every loop through `_keep_task`, which holds it in the module-level `_background_tasks` set and releases it through a done-callback. The same loops start under the same conditions, so no job, queue or claim semantics changed. **Fixed on `feat/v6` (`ab7cb8a`)**; `BackgroundLoopRetentionTests` in `tests/test_worker.py` pins the reference set, the release on completion and the no-duplicate rule. The collection itself is not reproducible on CPython 3.13 — the loop's timer handle keeps a strong reference — so what is tested is the bookkeeping, not a collected task.
 9. **A fire-and-forget email could fail silently, and the coroutine could be abandoned — found and fixed.** `send_email` schedules `send_email_async` when a loop is running and no caller holds the result, so an SMTP failure surfaced only as asyncio's garbage-collection warning; `_log_failed_send` now retrieves that exception and logs it without the recipient. The coroutine is also built before `loop.create_task`, so a loop that refuses the task (typically during shutdown) raised into the caller and left the coroutine un-awaited: the scheduling step is now guarded the way `integrations.emit_event` guards its own, closing the coroutine and logging the loss instead of raising. **Fixed on `feat/v6` (`ab7cb8a`, `88860c6`)**; `BackgroundSendLoggingTests` and `UnschedulableSendTests` in `tests/test_mail.py` cover the logged failure, the quiet success and the refused schedule. The SMTP failure is mocked and no shutdown-time `RuntimeError` was reproduced — only injected — so the loss is recorded, never retried.
 10. **Producers re-create work regardless of a dead job or attempt state — a per-job attempt limit bounds one job, not the work.** Every producer in the matrix runs on its own timer and never reads a job's delivery state: `enqueue_due_insights` (`worker.py:1037–1054`) queues **every** opted-in company on every `INSIGHT_INTERVAL_SECONDS` tick with no settled or failed check; `enqueue_due_digests` (`worker.py:627`) queues a period again as soon as its `digest_log` claim is older than `DIGEST_CHECK_SECONDS`, whether the previous run failed, finished late or stopped; `retention` and `sitemap_scan` re-queue on the daily loop and after the `sitemap:scan:<website_id>` key's TTL; `topic_clusters` re-queues a `failed` run. Nothing the queue carries is visible to a producer — `attempt` lives inside the popped message and `NullDelivery` persists nothing — and no producer key says "this company or period already has a stopped job". Whatever a mechanism adds to a delivery record is therefore scoped to **one** `job_id`: the next tick or send hour mints a new job with `attempt: 0` and runs the same failing work again. This is finding 6 restated as a mechanism property: an attempt limit cannot bound repeats by itself. That is evidence about the producers as they are; whether a producer should suppress a key with a stopped job, carry an attempt budget across re-enqueues, or stay unchanged is D9's retry/terminal-state question, and D9's answer is [Recorded decision D9](preflight-v6.md#recorded-decision-d9).
 
-    **Consequence for the gate.** Gate V6-2G scenario 6 asks for "bounded attempts, then a terminal state; no repeat every interval; the failure is visible without reading a log" (`preflight-v6.md` → the V6-2G matrix). Delivery work alone can satisfy the terminal state and the visibility clause, but not the no-repeat clause: with the producers unchanged, the terminal job is followed by a fresh one on the next interval. The scenario cannot pass without a producer rule, whichever mechanism D9 chooses.
+    **Superseded (2026-11-30).** Every producer now goes through `job_queue.enqueue`, whose insert conflicts with a live row (`queued`, `processing` or `dead`) on `(type, natural_key)`; a tick during a retry cycle writes nothing and a `dead` row suppresses the next tick until an operator replay. The attempt count lives on the row, not in the popped message. The producer rule this finding says scenario 6 needs is therefore implemented.
+
+    **Consequence for the gate.** Gate V6-2G scenario 6 asks for "bounded attempts, then a terminal state; no repeat every interval; the failure is visible without reading a log" (`preflight-v6.md` → the V6-2G matrix). The row now supplies the bound and the terminal `dead` state, and suppression stops the next tick from minting a fresh job; the remaining evidence is the matrix run and the replay CLI, not a producer rule.
 
 ## What this does not decide
+
+> D9 answered these on 2026-11-29; this list is the pre-decision record. The current section records what was built.
 
 - Whether the guarantee should be at-least-once, at-most-once or job-specific (D9).
 - Whether to add acknowledgement/visibility-timeout, a reliable Redis processing list, or a database outbox.
@@ -60,7 +108,7 @@ The matrix above states each type's recovery path. This is the part of each path
 | **`sitemap_scan`** | A lost message costs a full `SITEMAP_SCAN_INTERVAL_SECONDS`. A crash after the page diff commits but before `claim_ingest`/`enqueue_job` (`worker.py:942-947`) leaves pages changed with no ingest queued, and the next scan sees `added=0, removed=0`, so knowledge stays stale until `CRAWL_REFRESH_HOURS` (24 h). | No claim row; the `sitemap:scan:<website_id>` key is best-effort and written after the enqueue. | The lost message, yes. The stranded diff, **no** — see *Three gaps that are not delivery problems*. |
 | **`insights`** | A lost message waits up to `INSIGHT_INTERVAL_SECONDS` (24 h); `processing` rows repeat the provider call after 30 min; `failed` stays retryable forever and the daily loop re-queues the company regardless. | The per-conversation claim prevents concurrent labelling, not repeated batches. | The lost message, yes. Bounded repeats only with an attempt count. |
 
-Across the six, at this snapshot: **0 of 6** types have a delivery record, **2 of 6** (`retention`, `sitemap_scan`) have no claim of any kind, **6 of 6** have no attempt counter, and a failed job is visible only as a `worker.job.failed` line plus the `ops:worker:job_failures` counter (findings 2, 6 and 7).
+Across the six, at this pre-cutover snapshot: **0 of 6** types had a delivery record, **2 of 6** (`retention`, `sitemap_scan`) had no claim of any kind, **6 of 6** had no attempt counter, and a failed job was visible only as a `worker.job.failed` line plus the `ops:worker:job_failures` counter (findings 2, 6 and 7). Under the cutover all six have a `job_queue` row with an attempt counter and a terminal `dead` state.
 
 ### Three gaps that are not delivery problems
 
@@ -71,6 +119,8 @@ These are handler and side-effect windows. No acknowledgement mechanism closes t
 3. **`ingest` redelivery.** `handle_ingest` sets `processing` itself instead of consulting `claim_ingest`, so a redelivered job re-crawls and re-embeds while another worker's crawl of the same site may be running. Adding the check changes the type from at-least-twice to at-most-once while the row says `processing`, which is the choice D9 §2 has to name — so it waits.
 
 ### The mechanism-neutral seam
+
+> **Superseded (2026-11-30):** this section records the 2026-11-26 seam, when `NullDelivery` was the shipped implementation. `SqlDelivery` is now shipped and `NullDelivery` is the test/pre-D9 implementation; the envelope and three-call interface described here are unchanged, but the "nothing observable" claims and the test counts below are the seam's run, not the cutover's. The current run is in the section above.
 
 Both D9 candidates need the same four things — a stable job identity, an in-flight state, a completion/failure transition carrying an attempt count, and one place that runs them — and differ only in where that state lives and how the next job is fetched. The shared part is what was built: three additive pieces, no migration, no new dependency, no new flag and no behaviour change. The differing part is deliberately not written.
 
@@ -92,11 +142,13 @@ Both D9 candidates need the same four things — a stable job identity, an in-fl
 
 **Tests and the re-run.** `tests/test_worker_delivery.py` is new (24 cases): the envelope's additive contract through `enqueue_job` (field for field, plus distinct ids), a legacy payload normalised at pop time, an existing envelope preserved, a malformed id or attempt replaced rather than trusted, `next_attempt` counting up without moving the id; one claim per job, with `complete` on return, `fail` on a raise, two claims for two jobs and an unknown type never claimed; and the unchanged failure count — one event, one `note_failure` call with the worker's own client, `retry=False`, the loop counting through the hook it always used; and that the `job_id`/`attempt` on `worker.job.received`, `worker.job.unknown` and `worker.job.failed` are the same for one job, including for a payload that carried no envelope. `tests/test_redis_helpers.py`'s old exact-payload pin was replaced by an additive-contract pin (`test_enqueue_payload_is_additive`), which still asserts every producer field by name.
 
-**The second implementation, in tests only.** `tests/test_worker_delivery.py::AckListDelivery` is an acknowledgement list written against nothing but the same three calls — `claim` marks an id in flight (and answers `None` for one already claimed), `complete` drops it, `fail` drops it and increments the attempt — and the consumer scenarios above run through it by replacing `worker.NullDelivery`, the one name the loop already reads. The handled-job, raising-handler, unknown-type and redelivery cases pass with it, a redelivery of the same `job_id` is claimed at `attempt 1` after a failure, and two copies of a payload with no id each get their own id and both run. So the three calls are enough for a mechanism that keeps state, and the duplicate rule stays D9 §2's: no line of `worker.worker()`, no handler and no `src/` module knows the class exists. Recorded 2026-11-26: full suite **79 modules / 1351 Python tests OK**, `node --test tests/*.mjs` **46/46**, Alembic head unchanged at `0b22b30bf930`. Gate V6-2G was re-run through `scripts/gate_v6_2g/run_disposable_redis.sh` on the pushed HEAD, `2c59e9f` (2026-11-27T00:23:03+00:00, clean tree so the commit cell carries no `+dirty`) — **11 passed, 3 blocked (items 6, 8, 12), 0 failed**, exit 0 — with the gate asserting this seam's evidence rather than just the counts: item 5 `Repeated job failure` pairs three `worker.job.received` lines with three `worker.job.failed` lines by `job_id` and requires `attempt` and `job_type` to match on each, and item 13 `Graceful shutdown` sends `kill -TERM` into two job types, a `digest` build and then a `retention` purge, each held on a table lock — both finish (11.2 s, 11.2 s) before `worker.stopped {"graceful":true}` with no `worker.job.failed`, and the hand-pushed payloads carry no envelope, which exercises the pop-time normalisation path for real.
+**The second implementation, in tests only.** `tests/test_worker_delivery.py::AckListDelivery` is an acknowledgement list written against nothing but the same three calls — `claim` marks an id in flight (and answers `None` for one already claimed), `complete` drops it, `fail` drops it and increments the attempt — and the consumer scenarios above run through it by replacing `worker.SqlDelivery` (with `NullDelivery` as the no-database implementation), the one name the loop already reads. The handled-job, raising-handler, unknown-type and redelivery cases pass with it, a redelivery of the same `job_id` is claimed at `attempt 1` after a failure, and two copies of a payload with no id each get their own id and both run. So the three calls are enough for a mechanism that keeps state, and the duplicate rule stays D9 §2's: no line of `worker.worker()`, no handler and no `src/` module knows the class exists. Recorded 2026-11-26: full suite **79 modules / 1351 Python tests OK**, `node --test tests/*.mjs` **46/46**, Alembic head unchanged at `0b22b30bf930`. Gate V6-2G was re-run through `scripts/gate_v6_2g/run_disposable_redis.sh` on the pushed HEAD, `2c59e9f` (2026-11-27T00:23:03+00:00, clean tree so the commit cell carries no `+dirty`) — **11 passed, 3 blocked (items 6, 8, 12), 0 failed**, exit 0 — with the gate asserting this seam's evidence rather than just the counts: item 5 `Repeated job failure` pairs three `worker.job.received` lines with three `worker.job.failed` lines by `job_id` and requires `attempt` and `job_type` to match on each, and item 13 `Graceful shutdown` sends `kill -TERM` into two job types, a `digest` build and then a `retention` purge, each held on a table lock — both finish (11.2 s, 11.2 s) before `worker.stopped {"graceful":true}` with no `worker.job.failed`, and the hand-pushed payloads carry no envelope, which exercises the pop-time normalisation path for real.
 
 **Sequence:** this was the first V6-20 commit — a refactor plus two additive log fields, with no policy in it. The replay/dead-letter procedure can be written in the same mechanism-neutral form (job id, outcome, who may re-push), but its pass conditions in the D9 brief's §6 stay unmet until the second implementation exists.
 
 ## What a crash, a duplicate and an unknown actually do (rehearsal)
+
+> **Pre-cutover rehearsal (2026-11-26).** The handler recovery windows it measured still apply, but its queue-level conclusion ("the message is gone", "a fresh worker does nothing") is superseded: a claimed job now keeps a `processing` row with a lease, the reaper returns an expired lease to `queued`, and the attempt profile retries it. An unknown type is settled `done`, not merely logged.
 
 Everything above is read from the code. This section is the same six types **run**, with the worker killed, a payload delivered twice and a payload nothing handles, so the recovery column stops being an inference. Recorded 2026-11-26 on commit `ff17bc1`, Alembic head `0b22b30bf930`:
 
@@ -148,36 +200,31 @@ This is D9 §2's input, not its answer: today a duplicate is harmless for `reten
 
 **What this does not do.** It ticks no box in `plans/PLAN_V6.md`: V6-20 stays unticked, gate V6-2G box 1 stays unsignable, and the D9 brief's §6 pass conditions are unchanged. It decides none of D9's four questions — it does not say whether a lost job is acceptable, whether a duplicate is, what the retry limit should be, or where a failure should be surfaced. It measures the behaviour those questions are about, on the day of the run, so the answer can be chosen against numbers instead of a reading of the code.
 
-## Operator runbook for background jobs (mechanism-neutral, before D9)
+## Operator runbook for background jobs (pre-cutover, kept for the record)
 
-What an operator can do **today**, on a queue that acknowledges nothing. It describes
-telling that work is happening, recognising a lost or stopped job from outside, and
-putting the work back through the job's own producer with that producer's claim and
-idempotency caveat attached. It is deliberately **not** the replay procedure V6-20's
-Done-when asks for: the questions only D9 can answer — who may replay, and where a
-replay is recorded — are left as blanks in §5.
+> **The queue changed on 2026-11-30.** `job_queue` is the source of truth: `queue:jobs` carries only nudges, a claimed job is a `processing` row with a lease, `reaper_loop` returns an expired lease to `queued`, and `worker.job.failed` comes from `SqlDelivery.fail` with the row's attempt. The replay CLI D9 records is not implemented; §5 records that gap. The per-type producer, claim and duplicate caveats below still apply; the queue-level "acknowledges nothing" description is history.
 
-Read-only throughout. Nothing here re-queues automatically, changes a job's handling
-or decides a mechanism; the two actions it describes are a producer tick and, as a
-last resort, a hand push.
+The sections below describe the pre-cutover queue. They remain useful for the per-type recovery and producer paths: telling that work is happening, recognising a lost or stopped job from outside, and putting the work back through the job's own producer with that producer's claim and idempotency caveat attached. The replay procedure is still D9's, and its CLI is not built.
 
 ### 1. Telling that work is happening
 
 Queue-level, for the deployment as a whole:
 
 ```bash
-redis-cli LLEN queue:jobs                       # backlog depth
-redis-cli GET ops:queue:last_pop                # when a worker last took something off
+redis-cli LLEN queue:jobs                       # pending nudges, not pending jobs
+redis-cli GET ops:queue:last_pop                # when a worker last took a nudge/timeout
 redis-cli GET ops:worker:heartbeat              # legacy: some worker is alive
 redis-cli --scan --pattern 'ops:worker:heartbeat:*'   # one per worker: <host>:<pid>
 redis-cli GET ops:worker:job_failures           # handler raises inside the alert window
 OPS_STATUS_TOKEN=… uv run python scripts/ops_status.py   # exit 0 clean / 1 critical / 2 unreadable
 ```
 
-What each of those does **not** prove: `last_pop` is "a worker popped *a* job", not
+For job state, query `job_queue` by `state` (`queued`/`processing`/`dead`); the Redis list is only the nudge channel.
+
+What each of those does **not** prove: `last_pop` is "a worker popped *a* nudge", not
 "this job ran"; the heartbeat names the loops the process started (`queue`,
-`scheduler`, `delivery`, `retention`, `topics`, `sitemap`, `insights`, plus `digest`
-only when `DIGEST_ENABLED`), not that any of them did work; `job_failures` counts
+`scheduler`, `reaper`, `delivery`, `retention`, `topics`, `sitemap`, `insights`, plus
+`digest` only when `DIGEST_ENABLED`), not that any of them did work; `job_failures` counts
 handler exceptions only, so a kill and an unknown type never move it; and a depth of
 0 means the queue is empty, not that the work happened.
 
@@ -208,35 +255,45 @@ Three failures look different, and only one of them says anything:
 1. **The worker stopped or crashed.** Heartbeat missing or stale
    (`worker.heartbeat_missing`/`worker.heartbeat_stale`), queue depth climbing while
    `ops:queue:last_pop` ages (`queue.age_high` once there is work waiting), and
-   `worker.count_low` when `OPS_EXPECTED_WORKERS` is configured. Anything the dead
-   process had already popped is gone: no `worker.job.failed`, no counter increment,
-   because the process that would have written either is gone.
+   `worker.count_low` when `OPS_EXPECTED_WORKERS` is configured. Under the cutover
+   the claimed row is not gone: it stays `processing` with its `lease_owner` and
+   `lease_expires_at`, and `reaper_loop` returns it to `queued` within 60 s of expiry
+   so the next consumer retries it on the row's attempt budget. Before the cutover,
+   anything the dead process had popped was gone: no `worker.job.failed`, no counter
+   increment, because the process that would have written either was gone.
 2. **One job was lost while the worker stayed healthy.** Heartbeat fresh, depth 0,
    `last_pop` recent, no completion line for that type — and whatever the type's own
    claim had time to write, left in its claim state:
+
+   Under the cutover every claimed job also leaves a `job_queue` row in `processing`
+   with a lease; the type-specific state below is what the handler's own claim left
+   in addition.
 
    | Type | What a lost job leaves behind |
    |---|---|
    | `ingest` | `websites.ingest_status = processing` until the 6 h stale window |
    | `digest` | a `digest_log` claim with `sent_at` NULL |
    | `topic_clusters` | a `topic_cluster_runs` row left `running` |
-   | `retention`, `sitemap_scan`, `insights` | nothing at all |
+   | `retention`, `sitemap_scan`, `insights` | no type-specific claim; the `job_queue` row is the record |
 
-   **No `worker.job.failed` line and a flat `ops:worker:job_failures` is the normal
-   appearance of a lost job.** The absence of failures never means nothing was lost.
-3. **A handler raised.** `worker.job.failed` with `job_type`, `job_id` and `attempt`,
-   plus one increment of `ops:worker:job_failures` (the alert at
-   `JOB_FAILURE_ALERT_COUNT`). The loop moves on and does not retry, so the message is
-   gone; a failure that is deterministic reappears on the type's next tick — `digest`
-   after `DIGEST_CHECK_SECONDS` and the next send hour, `topic_clusters` on its tick
-   or after the 30 min stale window, `insights` on the next interval,
-   `retention`/`sitemap_scan` daily, `ingest` at the 6 h stuck-ingest recovery — and
-   nothing bounds how often.
+   Under the cutover, a reaped row produces `worker.jobs.reaped` and is retried
+   before any failure line; once its budget is exhausted, `worker.job.failed` is
+   written and the row is `dead`. A `dead` row is the durable "lost" state. Before
+   the cutover, no failure line and a flat `ops:worker:job_failures` was the normal
+   appearance of a lost job, and the absence of failures never meant nothing was lost.
+3. **A handler raised.** `SqlDelivery.fail` writes `worker.job.failed` with
+   `job_type`, `job_id` and the row's `attempt`, plus one increment of
+   `ops:worker:job_failures` (the alert at `JOB_FAILURE_ALERT_COUNT`). The row is
+   retried at `not_before` on its profile, or parked `dead` when the budget is
+   exhausted; a `dead` row suppresses the next producer tick. Before the cutover,
+   the loop moved on without a retry, so the message was gone and a deterministic
+   failure reappeared on the type's next tick with nothing bounding the repeats.
 
-A fourth case is neither lost nor failed in the alert's sense: a payload whose `type`
+A fourth case is neither lost nor failed in the alert's sense: a row whose `type`
 nothing handles gets one `worker.job.received` and one `worker.job.unknown` with the
-same `job_id`, **no** `worker.job.failed`, and no counter movement. It is a log line
-and nothing else.
+same `job_id`, **no** `worker.job.failed`, and no counter movement; `SqlDelivery`
+then marks the row `done`. A pre-cutover message of an unknown type is drained into a
+row first. The warning is its only trace.
 
 ### 3. Putting the work back, through its producer
 
@@ -269,14 +326,16 @@ worker restart, which runs `requeue_stuck_ingests` before consuming.
 | **`insights`** | `enqueue_due_insights()` | nothing: every opted-in company is queued on every tick. Per conversation, a `completed` row is refreshed only when the conversation grew and a `processing` row younger than `STALE_CLAIM_AFTER` (30 min) is skipped | Re-runs the provider classification for whatever is `failed` or stale; labels are refreshed in place, never duplicated, so the cost is provider spend | `INSIGHT_INTERVAL_SECONDS` (24 h) |
 
 The one thing that is not a producer: `redis-cli LPUSH queue:jobs '{"type":
-"retention", "company_id": "<uuid>"}'` still works, and the seam accepts a payload
-with no envelope (the id is minted at pop time, `attempt: 0`). It skips every
-producer claim, so it can repeat work the claim exists to prevent, and nothing
-distinguishes it from ordinary work afterwards. It is recorded here because it is
+"retention", "company_id": "<uuid>"}'` still works. `SqlDelivery.claim` drains it
+into a `job_queue` row (an ad-hoc key when its ids are missing) and runs it from
+there with the row's `job_id` and retry budget. It skips every producer claim, so it
+can repeat work the claim exists to prevent. It is recorded here because it is
 the only path left when the producer itself is broken — whether it stays available
 to an operator is D9 §3's call, not this document's.
 
 ### 4. What `job_id` does and does not prove
+
+> Under the cutover, `job_id` is the `job_queue.id` and is durable: the row's `state`, `attempt`, `lease_expires_at` and `last_error` are readable beside it. The pre-cutover limits below no longer apply to a claimed job.
 
 It **does** prove:
 
@@ -285,34 +344,36 @@ It **does** prove:
 - that a redelivery carried the same identity: `envelope()` preserves an existing
   `job_id` and `claim_of()` reports the `attempt` the payload arrived with;
 - that a payload pushed without one — by an operator, by `redis-cli`, or by a
-  producer that predates the seam — is still followable from its pop, because the id
-  is minted there;
+  producer that predates the seam — is still followable: the row's id is minted when
+  the message is drained, and its `attempt` starts at 0;
+- that a delivery record exists: a claimed job has a `processing` row, and `done`
+  and `dead` are terminal states;
 - which `request_id` the handler's own lines will carry, since the loop binds one per
   job.
 
 It **does not** prove:
 
-- that the job ran, finished or changed anything: `complete` is a no-op and no
-  terminal record exists, so a crashed job leaves its id in exactly one line (the
-  pop) and nowhere else;
-- uniqueness or de-duplication: nothing enforces one id per unit of work, and two
-  payloads that arrive without a `job_id` get two different ids — a duplicate push is
-  indistinguishable from a new job, while the same id appearing twice is the only
+- that the job ran or changed anything: under the cutover `done` proves the handler
+  returned, not that its external side effect is exactly-once; before the cutover
+  `complete` was a no-op and no terminal record existed;
+- uniqueness or de-duplication of a hand push: the live-key index suppresses a
+  second row for the same `(type, natural_key)`, but two malformed payloads with no
+  key get separate ad-hoc rows; the same id appearing twice is still the only
   evidence of a redelivery;
-- attempt semantics: `attempt` is whatever the payload said, and only a mechanism
-  increments it. Under `NullDelivery` every delivered job is `attempt: 0`, so a
-  non-zero attempt proves a producer set it, not that an earlier attempt was
-  recorded;
+- attempt semantics: under the cutover `attempt` is the row's own count, incremented
+  by `fail`; under the test `NullDelivery` every delivery is still `attempt: 0`. A
+  non-zero attempt proves the row failed at least once, not why;
 - that a replay is safe: `attempt: 1` says nothing about what the first attempt left
   behind (a half-refreshed crawl, an email already at the mail server);
-- age: the id is not a timestamp and a Redis list entry carries none, so `job_id`
-  cannot say when the job was queued or how long it has waited — `ops:queue:last_pop`
-  is the only age proxy and it is per queue, not per job;
-- that the log holds the only copy, or that a copy survives: nothing durable stores
-  the id, so log retention is the trace's retention;
+- age: the row has `created_at` and `not_before`, so a job's wait is queryable; the
+  Redis nudge itself still carries no per-job timestamp;
+- that the log holds the only copy: before the cutover nothing durable stored the
+  id; the row now does, and the log is the trace, not the record;
 - authority: nothing in the id says who asked for the run, or whether it was allowed.
 
-### 5. Left blank for D9
+### 5. Replay — D9's answer, not yet built
+
+D9 records the replay mechanism: an operator CLI that writes one `platform_audit_logs` row, keeps `attempt`, raises `max_attempts` by one profile, clamps the delay and returns a `dead` row to `queued` with `not_before = now`. The CLI does not exist in this checkout, so the operational blanks in the table remain.
 
 | Question | Owner | Recorded here |
 |---|---|---|
@@ -321,12 +382,12 @@ It **does not** prove:
 | Whether a replay may happen before the cause is found, and for which types | D9 §3 | **blank** |
 | Whether the hand push stays available to an operator at all | D9 §3 | **blank** |
 
-Until those are answered this is a description, not the procedure: V6-20 stays
-unticked and gate V6-2G box 1 stays unsignable.
+The mechanism is recorded; the implementation is not. V6-20 stays unticked and gate
+V6-2G box 1 stays unsignable until the matrix and replay run.
 
 ### 6. What this runbook does not decide
 
-The guarantee per type, the mechanism (acknowledgement list or durable record), the
-retry limit and backoff, dead-letter ownership, the replay authority and audit trail
-above, and where a failure is surfaced — all of it is D9's, and the options are
-the D9 brief in [`preflight-v6.md`](preflight-v6.md#appendix--d9-decision-brief).
+D9 decided the guarantee, mechanism, retry limits and replay shape on 2026-11-29; the
+replay implementation and its evidence are the open part in §5. This section is the
+pre-decision record; the options remain in the D9 brief in
+[`preflight-v6.md`](preflight-v6.md#appendix--d9-decision-brief).
