@@ -56,6 +56,7 @@ M13_REVISION = "c1f4a7d29b30"
 M13_PATH = (
     ROOT / "alembic" / "versions" / f"{M13_REVISION}_v6_m13_tenant_audit_logs.py"
 )
+M14_REVISION = "8f4c2d7a91e6"
 ACTIVE_INDEX = "uq_embed_tokens_website_id_active"
 
 
@@ -182,7 +183,7 @@ class EmbedTokenMigrationTests(unittest.TestCase):
         # Each migration must stay exactly one step behind the next one and the
         # chain must still start at the V2 head, or a later one was rebased onto
         # the wrong parent.
-        self.assertEqual(script.get_heads(), [M13_REVISION])
+        self.assertEqual(script.get_heads(), [M14_REVISION])
         self.assertEqual(script.get_revision(M9_REVISION).down_revision, M8_REVISION)
         self.assertEqual(script.get_revision(M8_REVISION).down_revision, M7_REVISION)
         self.assertEqual(script.get_revision(M7_REVISION).down_revision, M7_PARENT)
@@ -339,7 +340,7 @@ class TopicClusterMigrationTests(unittest.TestCase):
         config.set_main_option("script_location", str(ROOT / "alembic"))
         script = ScriptDirectory.from_config(config)
 
-        self.assertEqual(script.get_heads(), [M13_REVISION])
+        self.assertEqual(script.get_heads(), [M14_REVISION])
         self.assertEqual(script.get_revision(M8_REVISION).down_revision, M7_REVISION)
 
 
@@ -642,7 +643,7 @@ class TenantAuditMigrationTests(unittest.TestCase):
         config.set_main_option("script_location", str(ROOT / "alembic"))
         script = ScriptDirectory.from_config(config)
 
-        self.assertEqual(script.get_heads(), [M13_REVISION])
+        self.assertEqual(script.get_heads(), [M14_REVISION])
         self.assertEqual(
             script.get_revision(M13_REVISION).down_revision, M12_REVISION
         )
@@ -697,7 +698,7 @@ class SubscriptionMigrationTests(unittest.TestCase):
         config.set_main_option("script_location", str(ROOT / "alembic"))
         script = ScriptDirectory.from_config(config)
 
-        self.assertEqual(script.get_heads(), [M13_REVISION])
+        self.assertEqual(script.get_heads(), [M14_REVISION])
         self.assertEqual(
             script.get_revision(M11_REVISION).down_revision, M10_REVISION
         )
@@ -825,7 +826,7 @@ class PlatformMigrationTests(unittest.TestCase):
         config.set_main_option("script_location", str(ROOT / "alembic"))
         script = ScriptDirectory.from_config(config)
 
-        self.assertEqual(script.get_heads(), [M13_REVISION])
+        self.assertEqual(script.get_heads(), [M14_REVISION])
         self.assertEqual(
             script.get_revision(M12_REVISION).down_revision, M11_REVISION
         )

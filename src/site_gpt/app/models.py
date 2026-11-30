@@ -1107,3 +1107,108 @@ class PlatformSetting(BaseModel):
     )
 
     updated_by = relationship("User", passive_deletes=True)
+
+
+class JobQueue(BaseModel):
+    """One durable delivery row per job (V6-20, Recorded decision D9 = C).
+
+    Written by its producer, claimed by one worker under a lease, and settled
+    once: `queued` -> `processing` -> `done`, `processing` -> `queued` on a retry
+    with `not_before` set, or `dead` when the profile's attempts are exhausted.
+    A `dead` row still owns its key, so the next producer tick writes nothing
+    until an operator replay grants a new budget.
+
+    Inert until the mechanism is wired: nothing reads or writes this table yet,
+    and `queue:jobs` is still the only transport.
+    """
+
+    __tablename__ = "job_queue"
+
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('queued', 'processing', 'done', 'dead')",
+            name="ck_job_queue_state",
+        ),
+        # D9 §8.4: a live row owns its key, so a producer's insert conflicts and
+        # writes nothing while a queued, processing or dead row exists. Settled
+        # rows are history and must not block the next job.
+        Index(
+            "uq_job_queue_type_natural_key_live",
+            "type",
+            "natural_key",
+            unique=True,
+            postgresql_where=text("state IN ('queued', 'processing', 'dead')"),
+            # The suite runs on SQLite; without the same predicate there the
+            # table would get a full unique index and a second job for a settled
+            # key could never be inserted, which is not the rule.
+            sqlite_where=text("state IN ('queued', 'processing', 'dead')"),
+        ),
+        Index("idx_job_queue_due", "state", "not_before"),
+        Index("idx_job_queue_settled", "state", "finished_at"),
+    )
+
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    # The type's natural key, encoded once by the producer (company, period or
+    # website) so one partial index covers all six types.
+    natural_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Ids and parameters only; never a message, a transcript or an address.
+    payload: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="queued")
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Required, not defaulted: the retry profile has to be named at insert.
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    not_before: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class DigestRecipient(BaseModel):
+    """One recipient's send state for one digest period (V6-20, D9 §8.7).
+
+    The row moves `pending` -> `sending` in its own commit **before** the SMTP
+    call and `sending` -> `sent` once the server accepts, so a crash after the
+    send cannot mail that recipient twice. `recipient` is cleared in the same
+    transaction that stamps `sent`; a `sending` row that never confirmed is a
+    detected loss an operator may replay, never an automatic re-send.
+
+    Inert until the handler is changed: `digest_log` still records the period.
+    """
+
+    __tablename__ = "digest_recipients"
+
+    __table_args__ = (
+        # Null addresses are distinct in a unique index, so settled rows may
+        # coexist; while pending or sending this stops two rows for one
+        # recipient in the same period.
+        UniqueConstraint(
+            "company_id",
+            "period_start",
+            "recipient",
+            name="uq_digest_recipients_period_recipient",
+        ),
+        CheckConstraint(
+            "state IN ('pending', 'sending', 'sent', 'dead')",
+            name="ck_digest_recipients_state",
+        ),
+        Index("idx_digest_recipients_period", "company_id", "period_start"),
+        Index("idx_digest_recipients_created_at", "created_at"),
+    )
+
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+    )
+    period_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    recipient: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
