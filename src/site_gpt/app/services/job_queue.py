@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -56,6 +56,9 @@ MAX_ERROR_CHARS = 500
 #: One audit action per replay (D9 §8.6), written through the existing writer.
 REPLAY_ACTION = "job.replay"
 
+#: How many stopped rows the ops snapshot names; `scripts/jobs.py dead` pages
+#: further and carries each row's `last_error`.
+DEAD_SAMPLE = 5
 
 
 @dataclass(frozen=True)
@@ -474,6 +477,121 @@ def fail(
         )
     db.commit()
     return result
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    """An aware UTC datetime; SQLite hands a naive one back."""
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _age_from(value: datetime | None, now: datetime) -> float | None:
+    # An aggregate over no rows answers None; anything that is not a datetime is
+    # treated the same way rather than raised, because this view must not fail.
+    if not isinstance(value, datetime):
+        return None
+    moment = _utc(value)
+    return max(0.0, (now - moment).total_seconds())
+
+
+def queue_snapshot(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    sample: int = DEAD_SAMPLE,
+) -> dict[str, Any]:
+    """The delivery view `GET /api/ops/status` serves (V6-20; R5's clause).
+
+    A stopped job must be visible without reading a log: `dead` counts the rows a
+    producer key is waiting on a replay for, `dead_jobs` names the newest few (id,
+    type, natural key, attempt, stop time — `last_error` stays in the row and the
+    CLI), and `stuck` counts rows still `processing` past their lease, which is a
+    reaper that is not running or a database clock that disagrees.
+
+    `oldest_queued_age_seconds` and `oldest_dead_age_seconds` say how long the
+    oldest row in each set has been waiting, so "one dead row" and "one dead row
+    for three days" do not read the same. Everything is best-effort: a failed
+    read returns `ok: False` and the caller keeps its other evidence.
+    """
+    clock = _clock(now)
+    snapshot: dict[str, Any] = {
+        "ok": False,
+        "queued": 0,
+        "processing": 0,
+        "dead": 0,
+        "oldest_queued_age_seconds": None,
+        "oldest_dead_age_seconds": None,
+        "stuck": 0,
+        "stuck_for_seconds": None,
+        "dead_jobs": [],
+    }
+    expired = (
+        models.JobQueue.state == PROCESSING,
+        models.JobQueue.lease_expires_at.isnot(None),
+        models.JobQueue.lease_expires_at <= clock,
+    )
+    try:
+        counts = dict(
+            db.query(models.JobQueue.state, func.count())
+            .group_by(models.JobQueue.state)
+            .all()
+        )
+        oldest_queued = (
+            db.query(func.min(models.JobQueue.created_at))
+            .filter(models.JobQueue.state == QUEUED)
+            .scalar()
+        )
+        oldest_dead = (
+            db.query(func.min(models.JobQueue.finished_at))
+            .filter(models.JobQueue.state == DEAD)
+            .scalar()
+        )
+        stuck = (
+            db.query(func.count()).select_from(models.JobQueue).filter(*expired).scalar()
+        )
+        oldest_expired = (
+            db.query(func.min(models.JobQueue.lease_expires_at))
+            .filter(*expired)
+            .scalar()
+        )
+        dead_rows = (
+            db.query(models.JobQueue)
+            .filter(models.JobQueue.state == DEAD)
+            .order_by(
+                models.JobQueue.finished_at.desc().nullslast(),
+                models.JobQueue.created_at.desc(),
+            )
+            .limit(max(0, int(sample)))
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - a snapshot reports, it never raises
+        return snapshot
+
+    snapshot.update(
+        ok=True,
+        queued=int(counts.get(QUEUED) or 0),
+        processing=int(counts.get(PROCESSING) or 0),
+        dead=int(counts.get(DEAD) or 0),
+        oldest_queued_age_seconds=_age_from(oldest_queued, clock),
+        oldest_dead_age_seconds=_age_from(oldest_dead, clock),
+        stuck=int(stuck or 0),
+        stuck_for_seconds=_age_from(oldest_expired, clock),
+        dead_jobs=[
+            {
+                "id": str(row.id),
+                "type": row.type,
+                "natural_key": row.natural_key,
+                "attempt": int(row.attempt or 0),
+                "max_attempts": int(row.max_attempts or 0),
+                "stopped_at": (
+                    _utc(row.finished_at).isoformat() if row.finished_at else None
+                ),
+            }
+            for row in dead_rows
+        ],
+    )
+    return snapshot
 
 
 def replay(

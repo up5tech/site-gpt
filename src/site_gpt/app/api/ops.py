@@ -13,7 +13,8 @@ here are additive, as D8 requires. The split exists so an orchestrator can tell
   outage it can still serve through.
 
 `GET /api/ops/status` is the operator view: worker heartbeat age, queue depth
-and age, job-failure count, this process's 5xx window and the resulting alerts.
+and age, the durable `job_queue` state (a `dead` or stuck row, V6-20), the
+job-failure count, this process's 5xx window and the resulting alerts.
 It is not a tenant feature: the route answers 404 unless `OPS_STATUS_TOKEN` is
 set, and then requires that token (`X-Ops-Token`) compared in constant time.
 """
@@ -27,6 +28,7 @@ from sqlalchemy.orm import Session
 from site_gpt.app.core import telemetry
 from site_gpt.app.core.config import OPS_STATUS_TOKEN
 from site_gpt.app.db.session import get_db
+from site_gpt.app.services import job_queue
 from site_gpt.app.services.redis import (
     durability as redis_durability,
     get_client,
@@ -87,11 +89,16 @@ async def ops_status(
     # inside the redis section so a reader sees "queue is fine" and "a restart
     # would drop it" together instead of one hiding the other.
     redis_state["durability"] = await redis_durability()
+    db_ok = _db_answers(db)
     snapshot = telemetry.build_snapshot(
-        db_ok=_db_answers(db),
+        db_ok=db_ok,
         redis=redis_state,
         # V6-23: the sum every replica writes, beside this instance's window.
         fleet=await telemetry.fleet_window(client),
+        # V6-20: the rows a Redis nudge cannot show — a `dead` job, an expired
+        # lease, and how long each has waited. Read from the database, so a row
+        # is visible without a log and without the worker reporting it.
+        queue=job_queue.queue_snapshot(db),
     )
     # Operator data, never cached by a proxy or the browser.
     response.headers["Cache-Control"] = "no-store"

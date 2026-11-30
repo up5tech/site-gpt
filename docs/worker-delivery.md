@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Evidence for V6-20, with D9's mechanism implemented through the row-plus-nudge cutover.** D9 chose C ([Recorded decision D9](preflight-v6.md#recorded-decision-d9)): the row is the job and Redis is only a wake-up nudge. `SqlDelivery` became the shipped implementation on 2026-11-30; the cutover, polling, lease renewal, reaper and unknown-type settling are recorded in the current-implementation section below. The matrix, rehearsal and runbook are the pre-cutover evidence (2026-11-23/26/27), kept for the record; where they disagree with the current section, the current section wins. **V6-20 stays unticked** pending the seven-scenario matrix, dead-row visibility and the replay CLI. |
+| Status | **Evidence for V6-20, with D9's mechanism implemented through the row-plus-nudge cutover.** D9 chose C ([Recorded decision D9](preflight-v6.md#recorded-decision-d9)): the row is the job and Redis is only a wake-up nudge. `SqlDelivery` became the shipped implementation on 2026-11-30; the cutover, polling, lease renewal, reaper and unknown-type settling are recorded in the current-implementation section below. The matrix, rehearsal and runbook are the pre-cutover evidence (2026-11-23/26/27), kept for the record; where they disagree with the current section, the current section wins. **V6-20 stays unticked** pending the seven-scenario matrix; the replay CLI (`scripts/jobs.py`) and the `job_queue` view in `GET /api/ops/status` are implemented. |
 | Snapshot | Pre-cutover readings were taken on `feat/v6` at `3a4dbde`, Alembic head `0b22b30bf930` (2026-11-23); findings 1, 8 and 9 were then fixed on the same branch (`e4bdc21`, `ab7cb8a`, `88860c6`). **Cutover snapshot (2026-11-30):** working tree on `feat/v6` above `fb2bfea`, Alembic head `8f4c2d7a91e6` (M14); suite **82 modules / 1415 tests (14 skipped, 0 failures)**, `node --test tests/*.mjs` **46/46** (unchanged; no JS changed). |
 | Queue | `enqueue_job` writes one `job_queue` row (`enqueue_row` → `job_queue.enqueue`; a live or `dead` row for the same `(type, natural_key)` suppresses the write), then `LPUSH`es only `{"type":"wake"}`. The consumer `BRPOP`s with `WORKER_QUEUE_POP_TIMEOUT_SECONDS`, claims the next due row with `SELECT … FOR UPDATE SKIP LOCKED` under a 30-minute lease, settles it with `complete`/`fail` (retry profile or `dead`), renews the lease every 10 minutes while a handler runs, and a reaper returns expired leases every 60 seconds. A pre-cutover message is drained into a row; a failed drain/claim re-pushes the raw message. `lpush` + `brpop` keeps nudges FIFO, and a lost nudge costs one poll. |
 | Readings | Pre-cutover: `worker.py`, `services/redis.py`, `services/ingest_claim.py`, `services/digest.py`, `services/topics.py`, `services/insights.py`, `services/retention.py`, `services/sitemap.py`, `services/mail.py`; the matrix's crash column is what those paths implied, with no crash injected. Cutover: `worker.py`, `services/delivery.py`, `services/job_queue.py`, `services/redis.py`, `alembic/versions/8f4c2d7a91e6_v6_m14_job_queue.py`, `tests/test_worker_cutover.py`, `tests/test_job_queue.py`. |
@@ -45,7 +45,7 @@ Recorded 2026-11-30 on the `feat/v6` working tree above `fb2bfea`, Alembic head 
 
 ### What remains open
 
-V6-20 stays unticked. D9's evidence still needs the seven-scenario matrix per job type on disposable infrastructure and the replay transition: the operator CLI that writes one `platform_audit_logs` row, keeps `attempt`, raises `max_attempts` by one profile, clamps the delay and returns a `dead` row to `queued` with `not_before = now`. That CLI is not implemented here, and `GET /api/ops/status` does not yet expose `job_queue` state. The handler-side windows — `digest` duplicate/partial send, `sitemap_scan` diff-then-enqueue and `ingest` redelivery — are unchanged. The pre-cutover sections below remain the evidence for those windows.
+V6-20 stays unticked. D9's evidence still needs the seven-scenario matrix per job type on disposable infrastructure. The replay transition is implemented: `job_queue.replay`, reached as `scripts/jobs.py replay --job-id … --actor …`, keeps `attempt`, raises `max_attempts` by one profile's attempt count, clamps the delay, returns a `dead` row to `queued` with `not_before = now` and writes one `platform_audit_logs` row, while `scripts/jobs.py dead --limit` lists the stopped rows. What replay does not cover is the `digest_recipients` narrow case — that row needs the per-recipient sender §8.7 describes, which is not built. R5's visibility clause is met by `GET /api/ops/status`, which carries `job_queue.queue_snapshot`: counts by live state, the newest stopped rows with attempt and stop time, the oldest queued and stopped ages, and the rows `processing` past their lease, alerted as `queue.dead_rows` (warning) and `queue.lease_expired` (critical). The handler-side windows — `digest` duplicate/partial send, `sitemap_scan` diff-then-enqueue and `ingest` redelivery — are unchanged. The pre-cutover sections below remain the evidence for those windows.
 
 ## Matrix
 
@@ -202,9 +202,9 @@ This is D9 §2's input, not its answer: today a duplicate is harmless for `reten
 
 ## Operator runbook for background jobs (pre-cutover, kept for the record)
 
-> **The queue changed on 2026-11-30.** `job_queue` is the source of truth: `queue:jobs` carries only nudges, a claimed job is a `processing` row with a lease, `reaper_loop` returns an expired lease to `queued`, and `worker.job.failed` comes from `SqlDelivery.fail` with the row's attempt. The replay CLI D9 records is not implemented; §5 records that gap. The per-type producer, claim and duplicate caveats below still apply; the queue-level "acknowledges nothing" description is history.
+> **The queue changed on 2026-11-30.** `job_queue` is the source of truth: `queue:jobs` carries only nudges, a claimed job is a `processing` row with a lease, `reaper_loop` returns an expired lease to `queued`, and `worker.job.failed` comes from `SqlDelivery.fail` with the row's attempt. Replay is `scripts/jobs.py replay` (§5). The per-type producer, claim and duplicate caveats below still apply; the queue-level "acknowledges nothing" description is history.
 
-The sections below describe the pre-cutover queue. They remain useful for the per-type recovery and producer paths: telling that work is happening, recognising a lost or stopped job from outside, and putting the work back through the job's own producer with that producer's claim and idempotency caveat attached. The replay procedure is still D9's, and its CLI is not built.
+The sections below describe the pre-cutover queue. They remain useful for the per-type recovery and producer paths: telling that work is happening, recognising a lost or stopped job from outside, and putting the work back through the job's own producer with that producer's claim and idempotency caveat attached. The replay procedure is D9's and is now `scripts/jobs.py`; the per-type caveats it has to respect are below.
 
 ### 1. Telling that work is happening
 
@@ -371,23 +371,23 @@ It **does not** prove:
   id; the row now does, and the log is the trace, not the record;
 - authority: nothing in the id says who asked for the run, or whether it was allowed.
 
-### 5. Replay — D9's answer, not yet built
+### 5. Replay — D9's answer, implemented 2026-11-30
 
-D9 records the replay mechanism: an operator CLI that writes one `platform_audit_logs` row, keeps `attempt`, raises `max_attempts` by one profile, clamps the delay and returns a `dead` row to `queued` with `not_before = now`. The CLI does not exist in this checkout, so the operational blanks in the table remain.
+D9 records the replay mechanism, and it is now `scripts/jobs.py`: `replay --job-id … --actor …` keeps `attempt`, raises `max_attempts` by one profile's attempt count (6 interactive, 4 periodic, 1 send), reads the delay clamped at the table's last entry, returns a `dead` row to `queued` with `not_before = now` and writes one `platform_audit_logs` row (`job.replay`) carrying the type, the natural key, the previous state and the ceiling before and after. `dead --limit` lists the stopped rows with their attempt and last error, and `--actor` is required because an out-of-band action still has to say who took it. `tests/test_job_replay.py` covers the grant, the three profiles, the clamped retry, the audit row, the refusals and the CLI. It replays `job_queue` rows only: a `digest_recipients` row needs the per-recipient sender from §8.7, which is not built. The table below keeps the policy questions D9 left open.
 
 | Question | Owner | Recorded here |
 |---|---|---|
 | Who may re-push a job — role, on-call, approval, self-service? | D9 §3 | **blank** |
-| Where a replay is recorded — audit row, event, log? | D9 §3/§4 | **blank**; today a replay is indistinguishable from a first delivery, because a hand push or a producer tick produces the same `worker.job.received` line |
+| Where a replay is recorded — audit row, event, log? | D9 §3/§4 | **answered:** one `platform_audit_logs` row `job.replay` (actor, job id, type, previous state, `attempt`, ceiling before and after); the row's own `attempt` still leads the next `worker.job.received` |
 | Whether a replay may happen before the cause is found, and for which types | D9 §3 | **blank** |
 | Whether the hand push stays available to an operator at all | D9 §3 | **blank** |
 
-The mechanism is recorded; the implementation is not. V6-20 stays unticked and gate
-V6-2G box 1 stays unsignable until the matrix and replay run.
+The mechanism is recorded and the CLI exists; what V6-20 still lacks is the matrix run on disposable infrastructure and the dead-row visibility, so it stays unticked and gate V6-2G box 1 stays unsignable.
 
 ### 6. What this runbook does not decide
 
 D9 decided the guarantee, mechanism, retry limits and replay shape on 2026-11-29; the
-replay implementation and its evidence are the open part in §5. This section is the
-pre-decision record; the options remain in the D9 brief in
+replay CLI is implemented (§5), and its evidence on disposable infrastructure is
+the open part. This section is the pre-decision record; the options remain in the
+D9 brief in
 [`preflight-v6.md`](preflight-v6.md#appendix--d9-decision-brief).

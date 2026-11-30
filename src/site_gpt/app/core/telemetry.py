@@ -581,6 +581,41 @@ def evaluate(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 )
             )
 
+        # V6-20: the durable rows beside the queue keys. A `dead` row is a job
+        # that stopped without settling and now suppresses its producer key until
+        # an operator replays it, and a `processing` row past its lease is a
+        # reaper that is not running. Both are the visibility R5 asks for; the
+        # counts are skipped when the database itself is unreachable, because
+        # `api.database_unreachable` already covers that.
+        job_rows = snapshot.get("job_queue") or {}
+        if job_rows.get("ok"):
+            dead = int(job_rows.get("dead") or 0)
+            if dead:
+                alerts.append(
+                    _alert(
+                        "queue.dead_rows",
+                        "warning",
+                        "Jobs have stopped without settling: each dead row "
+                        "suppresses its key until an operator replays it.",
+                        dead=dead,
+                        oldest_dead_age_seconds=job_rows.get(
+                            "oldest_dead_age_seconds"
+                        ),
+                    )
+                )
+            stuck = int(job_rows.get("stuck") or 0)
+            if stuck:
+                alerts.append(
+                    _alert(
+                        "queue.lease_expired",
+                        "critical",
+                        "Rows are processing past their lease: the reaper is not "
+                        "running, or the database clock disagrees with the rows.",
+                        stuck=stuck,
+                        stuck_for_seconds=job_rows.get("stuck_for_seconds"),
+                    )
+                )
+
         # V6-23: an eviction policy or a restart without persistence can delete
         # `queue:jobs`, which has no copy anywhere else. Unreadable settings are
         # not alerted (managed Redis often refuses CONFIG); a *read* settings set
@@ -634,13 +669,15 @@ def build_snapshot(
     redis: dict[str, Any],
     api: dict[str, Any] | None = None,
     fleet: dict[str, Any] | None = None,
+    queue: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """The operator snapshot: inputs, thresholds and the alerts they raise.
 
     `api` is this process's window; `fleet` (V6-23) is the replicas' sum and
     rides inside it, so a reader sees the detail and the number the alert used
-    side by side.
+    side by side. `queue` is the durable `job_queue` view (V6-20), absent from a
+    producer that has not read the rows.
     """
     moment = now or datetime.now(UTC)
     local_api = dict(api or request_window())
@@ -652,6 +689,8 @@ def build_snapshot(
         "redis": redis,
         "api": local_api,
     }
+    if queue is not None:
+        snapshot["job_queue"] = queue
     snapshot["alerts"] = evaluate(snapshot)
     snapshot["thresholds"] = {
         "worker_heartbeat_stale_seconds": WORKER_HEARTBEAT_STALE_SECONDS,

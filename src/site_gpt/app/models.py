@@ -1118,8 +1118,9 @@ class JobQueue(BaseModel):
     A `dead` row still owns its key, so the next producer tick writes nothing
     until an operator replay grants a new budget.
 
-    Inert until the mechanism is wired: nothing reads or writes this table yet,
-    and `queue:jobs` is still the only transport.
+    Wired since 2026-11-30: `redis.enqueue_job` writes this row and pushes only a
+    wake-up nudge, the worker claims it, and `scripts/jobs.py` replays a `dead`
+    one.
     """
 
     __tablename__ = "job_queue"
