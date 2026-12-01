@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Evidence for V6-20, with D9's mechanism implemented through the row-plus-nudge cutover.** D9 chose C ([Recorded decision D9](preflight-v6.md#recorded-decision-d9)): the row is the job and Redis is only a wake-up nudge. `SqlDelivery` became the shipped implementation on 2026-11-30; the cutover, polling, lease renewal, reaper and unknown-type settling are recorded in the current-implementation section below. The matrix, rehearsal and runbook are the pre-cutover evidence (2026-11-23/26/27), kept for the record; where they disagree with the current section, the current section wins. **V6-20 stays unticked** pending the seven-scenario matrix; the replay CLI (`scripts/jobs.py`) and the `job_queue` view in `GET /api/ops/status` are implemented. |
+| Status | **Evidence for V6-20, with D9's mechanism implemented through the row-plus-nudge cutover.** D9 chose C ([Recorded decision D9](preflight-v6.md#recorded-decision-d9)): the row is the job and Redis is only a wake-up nudge. `SqlDelivery` became the shipped implementation on 2026-11-30; the cutover, polling, lease renewal, reaper and unknown-type settling are recorded in the current-implementation section below. The matrix, rehearsal and runbook are the pre-cutover evidence (2026-11-23/26/27), kept for the record; where they disagree with the current section, the current section wins. **V6-20 stays unticked**: the replay CLI (`scripts/jobs.py`) and the `job_queue` view in `GET /api/ops/status` are implemented, and the seven-scenario matrix has its first full run (2026-12-01, below) — 32 PASS, 8 CAUGHT, 2 N/A — with every caught window still open. |
 | Snapshot | Pre-cutover readings were taken on `feat/v6` at `3a4dbde`, Alembic head `0b22b30bf930` (2026-11-23); findings 1, 8 and 9 were then fixed on the same branch (`e4bdc21`, `ab7cb8a`, `88860c6`). **Cutover snapshot (2026-11-30):** working tree on `feat/v6` above `fb2bfea`, Alembic head `8f4c2d7a91e6` (M14); suite **82 modules / 1415 tests (14 skipped, 0 failures)**, `node --test tests/*.mjs` **46/46** (unchanged; no JS changed). |
 | Queue | `enqueue_job` writes one `job_queue` row (`enqueue_row` → `job_queue.enqueue`; a live or `dead` row for the same `(type, natural_key)` suppresses the write), then `LPUSH`es only `{"type":"wake"}`. The consumer `BRPOP`s with `WORKER_QUEUE_POP_TIMEOUT_SECONDS`, claims the next due row with `SELECT … FOR UPDATE SKIP LOCKED` under a 30-minute lease, settles it with `complete`/`fail` (retry profile or `dead`), renews the lease every 10 minutes while a handler runs, and a reaper returns expired leases every 60 seconds. A pre-cutover message is drained into a row; a failed drain/claim re-pushes the raw message. `lpush` + `brpop` keeps nudges FIFO, and a lost nudge costs one poll. |
 | Readings | Pre-cutover: `worker.py`, `services/redis.py`, `services/ingest_claim.py`, `services/digest.py`, `services/topics.py`, `services/insights.py`, `services/retention.py`, `services/sitemap.py`, `services/mail.py`; the matrix's crash column is what those paths implied, with no crash injected. Cutover: `worker.py`, `services/delivery.py`, `services/job_queue.py`, `services/redis.py`, `alembic/versions/8f4c2d7a91e6_v6_m14_job_queue.py`, `tests/test_worker_cutover.py`, `tests/test_job_queue.py`. |
@@ -45,7 +45,129 @@ Recorded 2026-11-30 on the `feat/v6` working tree above `fb2bfea`, Alembic head 
 
 ### What remains open
 
-V6-20 stays unticked. D9's evidence still needs the seven-scenario matrix per job type on disposable infrastructure. The replay transition is implemented: `job_queue.replay`, reached as `scripts/jobs.py replay --job-id … --actor …`, keeps `attempt`, raises `max_attempts` by one profile's attempt count, clamps the delay, returns a `dead` row to `queued` with `not_before = now` and writes one `platform_audit_logs` row, while `scripts/jobs.py dead --limit` lists the stopped rows. What replay does not cover is the `digest_recipients` narrow case — that row needs the per-recipient sender §8.7 describes, which is not built. R5's visibility clause is met by `GET /api/ops/status`, which carries `job_queue.queue_snapshot`: counts by live state, the newest stopped rows with attempt and stop time, the oldest queued and stopped ages, and the rows `processing` past their lease, alerted as `queue.dead_rows` (warning) and `queue.lease_expired` (critical). The handler-side windows — `digest` duplicate/partial send, `sitemap_scan` diff-then-enqueue and `ingest` redelivery — are unchanged. The pre-cutover sections below remain the evidence for those windows.
+V6-20 stays unticked. D9's matrix now has its first full run on disposable infrastructure (2026-12-01, *Seven-scenario matrix run* below): 32 PASS, 8 CAUGHT, 2 N/A, none INCONCLUSIVE. The caught rows are open work, not closure — four types absorb a transient provider failure and settle `done`, `sitemap_scan` reports a failed fetch as 'nothing changed', `ingest` re-crawls on redelivery and repeats provider calls after a crash, and `digest` repeats a send when the crash lands between the mail and `sent_at`. The replay transition is implemented: `job_queue.replay`, reached as `scripts/jobs.py replay --job-id … --actor …`, keeps `attempt`, raises `max_attempts` by one profile's attempt count, clamps the delay, returns a `dead` row to `queued` with `not_before = now` and writes one `platform_audit_logs` row, while `scripts/jobs.py dead --limit` lists the stopped rows. What replay does not cover is the `digest_recipients` narrow case — that row needs the per-recipient sender §8.7 describes, which is not built. R5's visibility clause is met by `GET /api/ops/status`, which carries `job_queue.queue_snapshot`: counts by live state, the newest stopped rows with attempt and stop time, the oldest queued and stopped ages, and the rows `processing` past their lease, alerted as `queue.dead_rows` (warning) and `queue.lease_expired` (critical). The handler-side windows — `digest` duplicate/partial send, `sitemap_scan` diff-then-enqueue and `ingest` redelivery — are unchanged. The pre-cutover sections below remain the evidence for those windows.
+
+## Seven-scenario matrix run — 2026-12-01
+
+`preflight-v6.md` §6 names seven scenarios. This is the first run that exercises all seven against all six types, on disposable infrastructure. The harness is `scripts/v6_20_matrix/` and its README states what it stubs.
+
+- **Run:** started 2026-12-01T04:01:27Z on `feat/v6` at `df519b0`, with the harness in the same commit.
+- **Database:** `v6_gate_2g_matrix` on `127.0.0.1:5432`, created, migrated to Alembic head `8f4c2d7a91e6`, dropped at the end. **Redis:** its own `redis:6.2` container on a random loopback port, flushed before and after every scenario, removed at the end. No live Redis and no production database were involved.
+- **The worker is real:** a `site_gpt.app.worker` subprocess started from a `-c` snippet in its own session and killed with `kill -9`. The scenarios read `job_queue` rows by id, the worker's `worker.*` log events, and each type's own tables.
+- **The stubs:** an HTTP provider serving the chat/embeddings shape in `ok`, `fail` and `fail_once` modes, an SMTP sink that accepts without AUTH, and a local `PageServer` for the site under crawl, with the SSRF guard patched to allow loopback **in the worker subprocess only**.
+- **The clocks it fakes, and only these:** the reaper's lease is backdated by −1 min instead of waiting `CLAIM_LEASE` (30 min); a retry's `not_before` by −1 min instead of the profile's backoff (up to 8 h); and, for one `digest` scenario, the `digest_log` claim by −2 h so it is older than `DIGEST_CHECK_SECONDS`.
+
+**Totals: 32 PASS, 8 CAUGHT, 2 N/A, 0 INCONCLUSIVE, 0 UNRUN.** A CAUGHT row is evidence, not a closure: it says the run reached a window the matrix exists to find. Neither R5 nor V6-20 closes on it, and gate V6-2G box 1 stays unsignable.
+
+### Per-type verdicts
+
+**`retention`** — 5 PASS, 2 N/A.
+
+| # | Scenario | Verdict | What the run saw |
+|---|---|---|---|
+| 1 | Crash before the handler's first commit | **PASS** | the row survived the kill, was re-delivered by the reaper and completed; no side effect before the kill |
+| 2 | Crash during the handler | **PASS** | the purge resumed from its own committed batches and removed every expired row once (12 000 → 3 000 → 0) |
+| 3 | Crash after the external effect, before acknowledgement | **N/A** | this type has no external send or provider call, so there is no duplicate to observe |
+| 4 | Crash after the commit, before the acknowledgement | **PASS** | the second purge deleted nothing: the cutoff had nothing left to remove |
+| 5 | Transient provider or database failure | **N/A** | no provider or HTTP dependency is on this type's path, so the harness has no transient to inject |
+| 6 | Poison job (deterministic failure) | **PASS** | bounded at 4 attempts, parked dead with the error kept, the next producer tick wrote nothing, and the row is in the ops view |
+| 7 | Duplicate delivery | **PASS** | the duplicate was drained into the live row instead of running twice |
+
+**`ingest`** — 4 PASS, 3 CAUGHT.
+
+| # | Scenario | Verdict | What the run saw |
+|---|---|---|---|
+| 1 | Crash before the handler's first commit | **PASS** | the row survived the kill, was re-delivered by the reaper and completed; no side effect before the kill |
+| 2 | Crash during the handler | **PASS** | the retry completed the work and the partial state stayed the one the type documents |
+| 3 | Crash after the external effect, before acknowledgement | **CAUGHT** | the retry repeated the llm effect: 2 calls before the kill, 4 after, 2 duplicates |
+| 4 | Crash after the commit, before the acknowledgement | **CAUGHT** | the second delivery re-crawled and re-embedded the site (2 provider call(s)); `handle_ingest` does not consult `claim_ingest` |
+| 5 | Transient provider or database failure | **CAUGHT** | the injected llm failure was absorbed: the row settled `done` at attempt 0 with 0 `worker.job.failed` events, and `websites.ingest_status` still read `completed` |
+| 6 | Poison job (deterministic failure) | **PASS** | bounded at 6 attempts, parked dead with the error kept, the next producer tick wrote nothing, and the row is in the ops view |
+| 7 | Duplicate delivery | **PASS** | the duplicate was drained into the live row instead of running twice |
+
+**`sitemap_scan`** — 6 PASS, 1 CAUGHT.
+
+| # | Scenario | Verdict | What the run saw |
+|---|---|---|---|
+| 1 | Crash before the handler's first commit | **PASS** | the row survived the kill, was re-delivered by the reaper and completed; no side effect before the kill |
+| 2 | Crash during the handler | **PASS** | the retry completed the work and the partial state stayed the one the type documents |
+| 3 | Crash after the external effect, before acknowledgement | **PASS** | the retry refetched the sitemap, which is a read: no row changed and no ingest was queued twice |
+| 4 | Crash after the commit, before the acknowledgement | **PASS** | the second scan found an empty diff: it refetched, and no page was added or retired twice |
+| 5 | Transient provider or database failure | **CAUGHT** | a failed fetch completes the job as 'nothing changed': no failure is recorded and no retry follows |
+| 6 | Poison job (deterministic failure) | **PASS** | bounded at 4 attempts, parked dead with the error kept, the next producer tick wrote nothing, and the row is in the ops view |
+| 7 | Duplicate delivery | **PASS** | the duplicate was drained into the live row instead of running twice |
+
+**`digest`** — 5 PASS, 2 CAUGHT.
+
+| # | Scenario | Verdict | What the run saw |
+|---|---|---|---|
+| 1 | Crash before the handler's first commit | **PASS** | the row survived the kill, was re-delivered by the reaper and completed; no side effect before the kill |
+| 2 | Crash during the handler | **PASS** | the retry took the stale claim over and stamped the period sent (this row is a race: the previous run caught it, below) |
+| 3 | Crash after the external effect, before acknowledgement | **CAUGHT** | the retry repeated the mail effect once: 2 mails for one period (1 duplicate) |
+| 4 | Crash after the commit, before the acknowledgement | **PASS** | `digest_log.sent_at` made the second delivery a no-op: no second email |
+| 5 | Transient provider or database failure | **CAUGHT** | the injected mail failure was absorbed: the row settled `done` at attempt 0 with 0 `worker.job.failed` events, the claim was deleted and no mail was sent |
+| 6 | Poison job (deterministic failure) | **PASS** | bounded at 1 attempt, parked dead with the error kept, the next producer tick wrote nothing, and the row is in the ops view |
+| 7 | Duplicate delivery | **PASS** | the duplicate was drained into the live row instead of running twice |
+
+**`topic_clusters`** — 6 PASS, 1 CAUGHT.
+
+| # | Scenario | Verdict | What the run saw |
+|---|---|---|---|
+| 1 | Crash before the handler's first commit | **PASS** | the row survived the kill, was re-delivered by the reaper and completed; no side effect before the kill |
+| 2 | Crash during the handler | **PASS** | the retry completed the work and the partial state stayed the one the type documents |
+| 3 | Crash after the external effect, before acknowledgement | **PASS** | the retry after the llm effect did not repeat it: the run row is the gate |
+| 4 | Crash after the commit, before the acknowledgement | **PASS** | the completed run row made the second delivery a no-op |
+| 5 | Transient provider or database failure | **CAUGHT** | the injected llm failure was absorbed: the row settled `done` at attempt 0 with 0 `worker.job.failed` events, and the window's run still read `completed` with its clusters written |
+| 6 | Poison job (deterministic failure) | **PASS** | bounded at 4 attempts, parked dead with the error kept, the next producer tick wrote nothing, and the row is in the ops view |
+| 7 | Duplicate delivery | **PASS** | the duplicate was drained into the live row instead of running twice |
+
+**`insights`** — 6 PASS, 1 CAUGHT.
+
+| # | Scenario | Verdict | What the run saw |
+|---|---|---|---|
+| 1 | Crash before the handler's first commit | **PASS** | the row survived the kill, was re-delivered by the reaper and completed; no side effect before the kill |
+| 2 | Crash during the handler | **PASS** | the retry completed the work and the partial state stayed the one the type documents |
+| 3 | Crash after the external effect, before acknowledgement | **PASS** | the retry after the llm effect did not repeat it: the per-conversation claim is the gate |
+| 4 | Crash after the commit, before the acknowledgement | **PASS** | the second delivery classified nothing new |
+| 5 | Transient provider or database failure | **CAUGHT** | the injected llm failure was absorbed: the row settled `done` at attempt 0 with 0 `worker.job.failed` events, and all 8 conversations still landed `completed` |
+| 6 | Poison job (deterministic failure) | **PASS** | bounded at 4 attempts, parked dead with the error kept, the next producer tick wrote nothing, and the row is in the ops view |
+| 7 | Duplicate delivery | **PASS** | the duplicate was drained into the live row instead of running twice |
+
+### What the eight CAUGHT rows are
+
+**1. Four types absorb a transient provider failure and report success** (`ingest`, `digest`, `topic_clusters`, `insights`; scenario 5). The stub answers the first call with a 500 and the rest normally. In every case the job row settled `done` at `attempt 0` with **zero** `worker.job.failed` events, because the handler catches the error and finishes: `ingest` ended with `websites.ingest_status=completed`, `topic_clusters` with a completed run and its clusters written, `insights` with 8 of 8 conversations labelled. The queue retries what a handler raises, and these handlers do not raise. For `digest` the handler also deletes the claim when every send failed, so the period is not lost — `period_settled` is false and the next `digest_hour` queues it again — but nothing told the operator that a whole week's mail did not go out.
+
+**2. `sitemap_scan` reports a failed fetch as `nothing changed`** (scenario 5). The handler's own rule is that a failed or empty fetch is a no-op, and the run confirms the consequence: one `done` row, no failure event, no retry, and a sitemap that has been unreachable for a week looks exactly like one with no changes.
+
+**3. `digest` repeats a send in the crash window** (scenario 3). The harness holds the `digest_log` claim row, so the kill lands after the sink accepted the mail and before `sent_at` can commit — `digest_log` rows=1 with `sent_at=0`, 1 mail sent. After backdating the claim and reaping the lease, the retry sent a second mail: **2 mails for one period, 1 duplicate**. This is the duplicate §5a's per-recipient sender and `sending` stamp exist to close, observed rather than argued from the code.
+
+**4. `ingest` repeats its provider calls (scenario 3) and re-crawls on redelivery (scenario 4).** Scenario 3: 2 effects before the kill, 4 after the retry — 2 duplicates. Scenario 4: a second delivery of the same payload created a second job row, re-crawled and re-embedded the site (2 provider calls) and left the same 2 documents, because `handle_ingest` does not consult `claim_ingest` — the residual the matrix above already records for this type.
+
+**5. `digest` can skip a period that never sent** (scenario 2, in the earlier run of the same tree). The kill landed after the claim committed and before the mail: the retry then met a claim younger than `DIGEST_CHECK_SECONDS`, sent nothing, and settled the job `done` with `sent_at=0` and `mail=0`. The period then waits for its next send hour.
+
+### Two rows are races, and one of them was forced
+
+Same code, same harness, two runs eleven minutes apart:
+
+| Row | Earlier run (03:50) | Recorded run (04:01) | Why it flips |
+|---|---|---|---|
+| `ingest` scenario 3 | PASS, 0 duplicates | CAUGHT, 2 duplicates | the kill lands between the provider call and its commit, or after it |
+| `digest` scenario 2 | CAUGHT, period skipped unsent | PASS, retry stamped and sent | the kill lands before or after `sent_at` commits |
+| `digest` scenario 3 | CAUGHT | CAUGHT | the claim row is held, so the kill cannot land after the stamp |
+
+A PASS on a racy row means that run did not land in the window; it does not mean the window is closed. Only `digest` scenario 3 is forced. `ingest` scenario 3 has no row to hold — the effect is the provider call itself — so its verdict is a sample, and the honest reading is that the duplicate exists and one of two runs hit it.
+
+### What the run does not show
+
+- `retention` scenarios 3 and 5 are N/A: the type has no external send and no provider call to duplicate or fail.
+- Every provider and the mail server are local stubs. The run proves the mechanism on this tree, not a real provider's timeouts, rate limits or partial responses.
+- The type tables are asserted where the evidence above prints them (`documents`, `websites.ingest_status`, `topic_cluster_runs`, `conversation_insights`, `digest_log`, the sink's mail count); other columns are not.
+- Verdicts are counted per job row id. A producer tick can add a second row for the same natural key once the first settles — `retention` scenario 7 shows one handled run and two rows for the key — so "the same key ran twice" is read from the handled-run count, not the row count.
+- One worker, one host, no contention: it says nothing about two workers racing for the same row, and it sent no mail and spent no provider money outside the sink.
+
+### Where it leaves the task
+
+R5 and V6-20 stay open. What remains is the five handlers that absorb a failure (a decision as much as a fix: is a silently degraded ingest acceptable?), `handle_ingest` consulting its claim, the `digest` per-recipient sender and `sending` stamp that §5a plans, and a per-type operator replay procedure. Any of it can be re-measured with one command: `bash scripts/v6_20_matrix/run.sh --type ingest --scenario 5`.
 
 ## Matrix
 
@@ -383,6 +505,67 @@ D9 records the replay mechanism, and it is now `scripts/jobs.py`: `replay --job-
 | Whether the hand push stays available to an operator at all | D9 §3 | **blank** |
 
 The mechanism is recorded and the CLI exists; what V6-20 still lacks is the matrix run on disposable infrastructure and the dead-row visibility, so it stays unticked and gate V6-2G box 1 stays unsignable.
+
+### 5a. Replay for `digest_recipients` — the plan, not implemented (2026-12-01)
+
+§5 replays a `job_queue` row. The one recovery path it does not cover is a **detected loss of a single digest email**: D9 §8.7 chooses the pre-send stamp over a provider idempotency key, so a crash after the mail server accepted but before the row is stamped `sent` leaves that recipient's row in `sending`, and nothing may resend it automatically. The operator resolves it, one recipient at a time. This section records what that path needs, in what order, and what blocks it today. Nothing here is implemented: `models.DigestRecipient` and the M14 `digest_recipients` table exist, and the model's own docstring says they are inert until the handler changes.
+
+**What exists today, and why it is not enough.** `services/digest.py::send_period` claims the period, builds it, resolves recipients (`digest_recipients`, else the company's active admins/managers), loops `send_email_async`, and then stamps `digest_log.sent_at` and `recipient_count` only if at least one send succeeded. It writes no recipient rows, records no per-recipient outcome, and a period whose every send failed deletes its claim and returns `failed` — the 2026-12-01 matrix run caught this (digest scenario 5: the job ends `done` with no `worker.job.failed`), so the row-level retry never sees the failure. `job_queue.replay` and `scripts/jobs.py replay|dead` therefore have nothing per-recipient to act on, and there is no read that names a stuck recipient.
+
+**Stage 0 — the sender, without which a replay has no target.** This is V6-20's own remaining work (§8.7), and each item is a prerequisite rather than a detail of the replay:
+
+1. One `digest_recipients` row per resolved recipient when the period is claimed, `pending`, address stored.
+2. `pending → sending` in its **own commit** before the SMTP call, so a crash leaves `sending`, not `pending`.
+3. `sending → sent` and the address cleared in the same transaction once the server accepts.
+4. A failed send records `last_error` on its row and does not end the job; the row's next state is decision **D-1** below.
+5. `digest.send_unknown` — a count of rows stuck `sending` past a threshold — because that is the page an operator answers; the counter does not exist in the code today.
+6. `digest_log.sent_at` must stop meaning "this job loop finished" (decision **D-2**).
+
+**Stage 1 — the replay, once Stage 0 exists.** A recipient replay is *not* a job replay: it is one SMTP send taken from a row that already carries the outcome, so it needs no lease, no `job_queue` row and no handler. It should:
+
+- take the row `with_for_update()`, re-read its state, and refuse without a write when the state is not replayable;
+- move it to `sending` and increment `attempt` in one commit **before** the SMTP call, in the same transaction as the audit row, so a crash mid-replay still leaves the grant recorded;
+- rebuild the message from the period (`build_digest`, `render_digest_html`, `company_name`) using `period_end` from `digest_log` and the stored `period_start` as the key — the body is not stored, and the audit records that it was rebuilt;
+- send once with `send_email_async`, then stamp `sent` and clear the address, or record the failure class on the row (never the address, never the body);
+- write one `platform_audit_logs` row: action `digest.recipient.replay`, target the row id, detail `{company_id, period_start, state_before, attempt_before, attempt_after, rebuilt: true, outcome}`. The address stays out of the audit and the log; `record_audit` redacts secret-shaped keys, and a recipient address is not secret-shaped, so the call site must simply not pass it.
+
+The CLI surface belongs in the same out-of-band tool: `scripts/jobs.py recipients --state sending --older-than 1h --limit 50` (id, company, period, state, attempt, last error, and the address — printed to the operator, never to a log), and `replay-recipient --row-id … --actor … [--reason …]`, with `--actor` required for the same reason §5 requires it. No HTTP route and no tenant role: a replay mails a customer.
+
+**Which states are replayable, and why.**
+
+| State | Replay | Reason |
+|---|---|---|
+| `sending` | **yes** — the case the path exists for | a crash after a possible accept; only the operator can decide to accept the duplicate risk |
+| `dead` | **yes**, with a reason | the row exhausted its own budget; a replay grants one send, and `attempt` keeps the history |
+| `pending` | **no** | the next `digest_hour` owns it; a replay would race that tick |
+| `sent` | **no** — refused | the address is already cleared and the send confirmed |
+| missing row, or a period past `DELIVERY_RETENTION_DAYS` | **no** — refused | the replay window is the retention window (D9 §8.5) |
+
+`attempt` on this table is a record, not a ceiling: every replay is an explicit operator act, so it increments and stops there. That is the one place the job replay's "grant a budget" rule does not transfer, and it should be stated in the CLI's own help text.
+
+**Blockers.** Each of these must be settled before the replay can be implemented as above.
+
+| # | Blocker | Why it blocks | Recommendation |
+|---|---|---|---|
+| B1 | The per-recipient sender is not built | `DigestRecipient` is inert; there is no row for a replay to read or lock | Stage 0 first, as its own task with its own tests |
+| B2 | `digest_log.sent_at` has two meanings | `claim_period` returns `None` once it is set, and `period_settled` treats the period as done, so stamping it while rows are still `pending` makes the next `digest_hour` unable to finish them — the opposite makes a finished period look unsent | D-2 below |
+| B3 | A send failure has no safe default state | `pending` re-sends a message the server may already have accepted (a duplicate email); `sending` turns a transient SMTP outage into an operator task (a detected loss) | D-1 below, verified against the local SMTP sink and the exceptions `aiosmtplib` actually raises |
+| B4 | Nothing purges `digest_recipients` | The table holds addresses; `retention.purge_company` expires `digest_log` but has no `digest_recipients` entry, so the address and the 30-day replay window are both unbounded | Add it to the batched purge on `DELIVERY_RETENTION_DAYS`, through `retention.delete_in_batches`, no new setting |
+| B5 | No read shows a stuck recipient | `GET /api/ops/status` carries `job_queue` state only, and `digest.send_unknown` does not exist | The `recipients --state` CLI in Stage 1, plus the counter on the ops view |
+| B6 | The body is not stored | A rebuild can differ from what the other recipients received (messages purged or changed since), and identical bytes cannot be promised | Rebuild, and say so in the audit; storing the rendered body on the row is the alternative and conflicts with the "ids and parameters only" payload rule |
+| B7 | Authority is unresolved | §5's table leaves "who may re-push a job" and "before the cause is found" blank; a replay here is customer-visible | Same authority as job replay, recorded before the CLI ships |
+| B8 | A rolled period | A replay of a period older than `previous_period` sends a stale report; only retention bounds how stale | Refuse past retention, warn in the CLI below one week |
+| B9 | Tests cannot run on SQLite alone | The row lock and the "one row per recipient per period" unique index are the concurrency proof; SQLite ignores `FOR UPDATE` | A PostgreSQL-only module on the `JOB_QUEUE_TEST_DATABASE_URL` pattern, plus a counting SMTP stub for the send |
+
+**Decisions this plan needs, with a recommendation.**
+
+- **D-1 — what an exception does to a row.** Recommend: an exception raised before the SMTP `DATA` phase (connect, auth, `RCPT` refused) leaves the row `pending` with `last_error`, because nothing was accepted and the next tick should retry; an exception after `DATA` — including a timeout — leaves it `sending`, because the server may have accepted. If the client cannot tell the phases apart, default to `sending`: the class invariant forbids a duplicate send, and a detected loss is recoverable while a duplicate is not. This needs a test against the local sink, not an assumption about `aiosmtplib`.
+- **D-2 — when the period is settled.** Recommend: `sent_at` is stamped only when no row is `pending` or `sending` — every recipient is `sent` or `dead`. `recipient_count` becomes the number of `sent` rows. That keeps `claim_period`'s "sent means done" true and lets the next `digest_hour` take over a claim left with pending rows (it already takes over an unsent claim older than `DIGEST_CHECK_SECONDS`).
+- **D-3 — job replay versus recipient replay.** Both should exist and neither should replace the other: replaying the dead `digest` job re-queues the period and the handler sends only the rows still `pending`; replaying one recipient sends that one row. Document the pair, because an operator reading only the job replay would expect it to finish a partial send, and under D9's option A the dead row is exactly what suppresses the tick that would otherwise do it.
+
+**Evidence this path would need.** PostgreSQL cases for the lock, the state refusals, the single audit row and the cleared address; a SQLite state-machine module for the four transitions; a counting SMTP stub proving one send per replay and none from a `sent` row; a crash-after-accept simulation leaving `sending` and no automatic resend; a next-`digest_hour` run finishing `pending` rows only; a replay of a `dead` row; purge past `DELIVERY_RETENTION_DAYS`; and a job-replay case proving it does not re-send a `sent` row.
+
+**What this does not change.** R5 and V6-20 stay open. The plan adds no code, no migration, no setting and no dependency. The seven-scenario matrix already records the `digest` handler windows this path is meant to close (*Seven-scenario matrix run* above, `digest` rows 3 and 5: the duplicate send and the swallowed total failure, 2 mails for one period and a period that ended `done` with no mail and no failure event); this section records what closing the second half — the operator's per-recipient action — requires.
 
 ### 6. What this runbook does not decide
 
