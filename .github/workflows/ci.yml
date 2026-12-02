@@ -1,0 +1,99 @@
+name: CI
+
+# V6-30 / recorded decision D10: the fast set blocks every change. It runs on a
+# hosted runner triggered by the repository, installs only from the committed
+# `uv.lock` and `frontend/package-lock.json`, and holds a read-only token with no
+# production, Stripe, SMTP or live-provider secret. The weekly gate run and the
+# browser journey (V6-32) are separate jobs and are not part of this workflow.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13.13"
+  NODE_VERSION: "24.19.0"
+  UV_VERSION: "0.11.13"
+
+jobs:
+  fast:
+    name: Fast checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # The app imports `db.session` at import time, so a URL must exist even
+      # though no test connects to a server (each builds its own SQLite
+      # engine). A file SQLite URL keeps the fast set provider-free and holds
+      # no credential; the Postgres-only job-queue cases skip without
+      # JOB_QUEUE_TEST_DATABASE_URL, which is V6-31's disposable-database work.
+      DATABASE_URL: sqlite:///./ci.db
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+
+      # Pinned uv; its cache is keyed by uv.lock, so a lockfile change is a miss
+      # and a stale cache can never satisfy a different dependency set.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.13.13"
+
+      # Node comes from .nvmrc and the npm cache from the frontend lockfile.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Python dependencies from uv.lock
+        run: uv sync --locked
+
+      - name: Show pinned runtimes
+        run: |
+          uv --version
+          uv run --frozen python --version
+          node --version
+          npm --version
+
+      - name: Check the interpreter matches .python-version
+        run: test "$(uv run --frozen python --version)" = "Python ${PYTHON_VERSION}"
+
+      - name: Python unit tests
+        run: uv run --frozen python -m unittest discover -s tests
+
+      - name: Import the API and the worker
+        run: uv run --frozen python -c "import site_gpt.app.main, site_gpt.app.worker"
+
+      - name: Node widget checks
+        run: node --test tests/*.mjs
+
+      - name: Single Alembic head
+        run: |
+          uv run --frozen python - <<'PY'
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+
+          heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
+          assert len(heads) == 1, f"expected exactly one Alembic head, found {heads}"
+          print("alembic head:", heads[0])
+          PY
+
+      - name: Install frontend dependencies from package-lock.json
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Frontend build and lint
+        working-directory: frontend
+        run: |
+          npm run build
+          npm run lint
