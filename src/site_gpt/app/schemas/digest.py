@@ -56,10 +56,22 @@ class DigestPreview(BaseModel):
 
 
 class DigestSendResult(BaseModel):
-    status: str  # "sent" | "skipped" | "empty" | "failed"
+    """`send_period`'s outcome (D-2's four exits).
+
+    The counts and `retry` are additive: without them the `response_model` would
+    drop the numbers that explain a `partial` status, because it serializes only
+    the fields declared here. `recipients` keeps its old meaning — delivered.
+    """
+
+    status: str  # "sent" | "partial" | "skipped" | "empty"
     reason: str | None = None
     recipients: int | None = None
     period_start: str | None = None
+    sent: int | None = None
+    pending: int | None = None
+    sending: int | None = None
+    dead: int | None = None
+    retry: bool | None = None
 
 
 class TrendPoint(BaseModel):

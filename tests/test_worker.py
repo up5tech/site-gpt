@@ -241,6 +241,8 @@ DIGEST_TABLES = [
     models.ChatFeedback.__table__,
     models.Setting.__table__,
     models.DigestLog.__table__,
+    # D-2's re-queue gate reads the per-recipient rows.
+    models.DigestRecipient.__table__,
     models.TopicCluster.__table__,
     models.TopicClusterRun.__table__,
 ]

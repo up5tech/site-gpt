@@ -1180,7 +1180,9 @@ class DigestRecipient(BaseModel):
     transaction that stamps `sent`; a `sending` row that never confirmed is a
     detected loss an operator may replay, never an automatic re-send.
 
-    Inert until the handler is changed: `digest_log` still records the period.
+    Written by `services.digest.send_period` (Stage 0 of V6-20a): `digest_log`
+    still records whether the period was delivered, and these rows carry the
+    per-recipient outcome a replay reads.
     """
 
     __tablename__ = "digest_recipients"

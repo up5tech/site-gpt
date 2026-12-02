@@ -9,11 +9,17 @@ the send lets two workers mail the same week.
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from site_gpt.app import models
 from site_gpt.app.api import digest as digest_api
+from site_gpt.app.db.base import Base
+from site_gpt.app.schemas.digest import DigestSendResult
 from site_gpt.app.services import digest, topics
 
 
@@ -447,6 +453,336 @@ class ClaimPeriodTests(unittest.TestCase):
         self.assertIs(row, stale)
         self.assertGreater(stale.updated_at, datetime.now(UTC) - timedelta(minutes=1))
         db.commit.assert_called_once()
+
+
+RECIPIENT_TABLES = [
+    models.Company.__table__,
+    models.DigestLog.__table__,
+    models.DigestRecipient.__table__,
+]
+
+
+def _recipient_session():
+    """A real SQLite database holding the three tables the sender touches."""
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=RECIPIENT_TABLES)
+    return engine, sessionmaker(bind=engine)()
+
+
+class PeriodSettledTests(unittest.TestCase):
+    """D-2: the re-queue gate reads the recipient rows, not only the claim."""
+
+    START = datetime(2026, 11, 9, tzinfo=UTC)
+
+    def setUp(self):
+        self.engine, self.db = _recipient_session()
+        self.company = models.Company(name="Acme")
+        self.db.add(self.company)
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _claim(self, sent_at=None, age=timedelta(hours=5)):
+        moment = datetime.now(UTC) - age
+        self.db.add(
+            models.DigestLog(
+                company_id=self.company.id,
+                period_start=self.START,
+                period_end=self.START + timedelta(days=7),
+                sent_at=sent_at,
+                recipient_count=0,
+                created_at=moment,
+                updated_at=moment,
+            )
+        )
+        self.db.commit()
+
+    def _row(self, state):
+        self.db.add(
+            models.DigestRecipient(
+                company_id=self.company.id,
+                period_start=self.START,
+                recipient=None if state == "sent" else "a@test",
+                state=state,
+                attempt=0,
+            )
+        )
+        self.db.commit()
+
+    def _settled(self, claim_age=timedelta(hours=1)):
+        stale_before = datetime.now(UTC) - claim_age
+        return digest.period_settled(
+            self.db, self.company.id, self.START, stale_before
+        )
+
+    def test_no_row_is_unsettled(self):
+        self.assertFalse(self._settled())
+
+    def test_a_stamped_period_is_settled(self):
+        self._claim(sent_at=datetime.now(UTC))
+        self.assertTrue(self._settled())
+
+    def test_rows_without_pending_are_settled_for_automation(self):
+        # `sending` is the operator's work: nothing queues an automatic retry.
+        self._claim()
+        self._row("sent")
+        self._row("sending")
+        self.assertTrue(self._settled())
+
+    def test_a_pending_row_keeps_the_period_unsent(self):
+        self._claim()
+        self._row("sent")
+        self._row("pending")
+        self.assertFalse(self._settled())
+
+    def test_zero_rows_stay_unsettled(self):
+        # D-2 rule (3): a claim without rows is recovered by the takeover.
+        self._claim()
+        self.assertFalse(self._settled())
+
+    def test_a_live_claim_belongs_to_its_worker(self):
+        self._claim(age=timedelta(seconds=5))
+        self._row("pending")
+        self.assertTrue(self._settled(claim_age=timedelta(hours=1)))
+
+
+class SendPeriodStageZeroTests(unittest.IsolatedAsyncioTestCase):
+    """D-2's four exits, the pre-send `sending` commit and the kept claim."""
+
+    START = datetime(2026, 11, 9, tzinfo=UTC)
+    END = datetime(2026, 11, 16, tzinfo=UTC)
+
+    def setUp(self):
+        self.engine, self.db = _recipient_session()
+        self.Session = sessionmaker(bind=self.engine)
+        self.company = models.Company(name="Acme")
+        self.db.add(self.company)
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _payload(self):
+        return {
+            "company_id": str(self.company.id),
+            "period_start": self.START.isoformat(),
+            "period_end": self.END.isoformat(),
+            "conversation_volume": 1,
+            "message_count": 4,
+            "new_contacts": 0,
+            "feedback_up": 0,
+            "feedback_down": 0,
+            "top_topics": [],
+            "unanswered_questions": [],
+        }
+
+    async def _send(self, recipients, side_effect=None):
+        send = AsyncMock(side_effect=side_effect)
+        emit = AsyncMock()
+        with (
+            patch.object(digest, "recipients_for", return_value=list(recipients)),
+            patch.object(digest, "build_digest", return_value=self._payload()),
+            patch.object(digest, "company_name", return_value="Acme"),
+            patch.object(digest, "send_email_async", new=send),
+            patch.object(digest, "emit_event_async", new=emit),
+        ):
+            result = await digest.send_period(
+                self.db,
+                self.company.id,
+                self.START,
+                self.END,
+                datetime.now(UTC) - timedelta(hours=1),
+            )
+        return result, send, emit
+
+    def _rows(self):
+        self.db.expire_all()
+        return (
+            self.db.query(models.DigestRecipient)
+            .order_by(models.DigestRecipient.created_at)
+            .all()
+        )
+
+    def _claim(self):
+        self.db.expire_all()
+        return self.db.query(models.DigestLog).one_or_none()
+
+    async def test_full_delivery_stamps_the_period_and_clears_addresses(self):
+        result, send, emit = await self._send(["a@test", "b@test"])
+
+        self.assertEqual(
+            {
+                key: result[key]
+                for key in (
+                    "status",
+                    "sent",
+                    "recipients",
+                    "pending",
+                    "sending",
+                    "dead",
+                    "retry",
+                )
+            },
+            {
+                "status": "sent",
+                "sent": 2,
+                "recipients": 2,
+                "pending": 0,
+                "sending": 0,
+                "dead": 0,
+                "retry": False,
+            },
+        )
+        self.assertEqual(send.await_count, 2)
+        for row in self._rows():
+            self.assertEqual(row.state, "sent")
+            self.assertIsNone(row.recipient)
+            self.assertEqual(row.attempt, 1)
+        claim = self._claim()
+        self.assertIsNotNone(claim.sent_at)
+        self.assertEqual(claim.recipient_count, 2)
+        emit.assert_awaited_once()
+        # The HTTP body keeps every number the status explains.
+        body = DigestSendResult.model_validate(result)
+        self.assertEqual((body.sent, body.pending, body.retry), (2, 0, False))
+
+    async def test_sending_is_committed_before_the_smtp_call(self):
+        seen = []
+
+        def observe(recipient, subject, body):
+            session = self.Session()
+            try:
+                row = session.query(models.DigestRecipient).one()
+                seen.append((row.state, row.attempt, row.recipient))
+            finally:
+                session.close()
+
+        await self._send(["a@test"], side_effect=observe)
+
+        self.assertEqual(seen, [("sending", 1, "a@test")])
+
+    async def test_pre_data_failure_leaves_pending_for_the_next_hour(self):
+        from fastapi_mail.errors import ConnectionErrors
+
+        async def deliver(recipient, subject, body):
+            if recipient == "b@test":
+                raise ConnectionErrors("connection refused")
+
+        result, _, emit = await self._send(
+            ["a@test", "b@test"], side_effect=deliver
+        )
+
+        self.assertEqual(result["status"], "partial")
+        self.assertTrue(result["retry"])
+        self.assertEqual((result["sent"], result["pending"]), (1, 1))
+        rows = {row.state: row for row in self._rows()}
+        self.assertIsNone(rows["sent"].recipient)
+        self.assertEqual(rows["pending"].recipient, "b@test")
+        self.assertEqual(
+            rows["pending"].last_error, "phase=pre_data class=ConnectionErrors"
+        )
+        # The kept claim is what lets the next digest hour finish the row.
+        self.assertIsNone(self._claim().sent_at)
+        emit.assert_not_awaited()
+
+    async def test_unknown_failure_leaves_sending_and_needs_an_operator(self):
+        async def deliver(recipient, subject, body):
+            raise RuntimeError("timed out")
+
+        result, _, emit = await self._send(["a@test"], side_effect=deliver)
+
+        self.assertEqual(
+            (result["status"], result["retry"], result["sending"]),
+            ("partial", False, 1),
+        )
+        row = self._rows()[0]
+        self.assertEqual(row.state, "sending")
+        self.assertEqual(row.last_error, "phase=unknown class=RuntimeError")
+        self.assertIsNone(self._claim().sent_at)
+        emit.assert_not_awaited()
+
+    async def test_zero_recipients_releases_the_claim_and_writes_no_rows(self):
+        result, send, emit = await self._send([])
+
+        self.assertEqual(
+            (result["status"], result["recipients"], result["retry"]),
+            ("skipped", 0, False),
+        )
+        self.assertEqual(result["reason"], "no recipients configured")
+        self.assertEqual(self.db.query(models.DigestLog).count(), 0)
+        self.assertEqual(self.db.query(models.DigestRecipient).count(), 0)
+        send.assert_not_awaited()
+        emit.assert_not_awaited()
+
+    async def test_every_send_failing_keeps_the_claim(self):
+        async def deliver(recipient, subject, body):
+            raise RuntimeError("provider down")
+
+        result, _, _ = await self._send(
+            ["a@test", "b@test"], side_effect=deliver
+        )
+
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["retry"])
+        self.assertEqual(self.db.query(models.DigestRecipient).count(), 2)
+        self.assertEqual(self.db.query(models.DigestLog).count(), 1)
+
+    async def test_a_kept_claim_stops_a_second_run(self):
+        async def deliver(recipient, subject, body):
+            raise RuntimeError("provider down")
+
+        await self._send(["a@test"], side_effect=deliver)
+        result, send, _ = await self._send(["a@test"])
+
+        self.assertEqual(result["status"], "skipped")
+        send.assert_not_awaited()
+
+    async def test_a_takeover_reuses_rows_and_sends_only_pending(self):
+        stale = datetime.now(UTC) - timedelta(hours=5)
+        self.db.add(
+            models.DigestLog(
+                company_id=self.company.id,
+                period_start=self.START,
+                period_end=self.END,
+                sent_at=None,
+                recipient_count=0,
+                created_at=stale,
+                updated_at=stale,
+            )
+        )
+        self.db.add_all(
+            [
+                models.DigestRecipient(
+                    company_id=self.company.id,
+                    period_start=self.START,
+                    recipient=None,
+                    state="sent",
+                    attempt=1,
+                ),
+                models.DigestRecipient(
+                    company_id=self.company.id,
+                    period_start=self.START,
+                    recipient="b@test",
+                    state="pending",
+                    attempt=0,
+                ),
+            ]
+        )
+        self.db.commit()
+
+        result, send, _ = await self._send(["a@test", "b@test"])
+
+        self.assertEqual((result["status"], result["sent"]), ("sent", 2))
+        self.assertEqual(send.await_count, 1)
+        self.assertEqual(send.await_args.args[0], "b@test")
+        self.assertEqual(self.db.query(models.DigestRecipient).count(), 2)
 
 
 if __name__ == "__main__":

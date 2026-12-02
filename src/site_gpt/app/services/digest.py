@@ -5,11 +5,14 @@ plus `collections.Counter`: no LLM call and no new dependency, so the same week
 always produces the same report and a preview is cheap enough to render on
 demand.
 
-Delivery is at-most-once. The `digest_log` row is inserted *before* the email is
-sent (with `sent_at` NULL); a crash, a retry or a second worker therefore finds
-the claim and sends nothing, and only the claiming worker stamps `sent_at`. A
-claim that is still unsent after the stale window belongs to a dead worker and
-can be taken over.
+Delivery is at-most-once, recorded per recipient (V6-20a, D1/D2). The
+`digest_log` row is inserted *before* the email is sent (with `sent_at` NULL), so
+a crash, a retry or a second worker finds the claim and does not start a second
+send. Each recipient then gets a `digest_recipients` row: `pending`, committed to
+`sending` before the SMTP call, and `sent` with the address cleared only once the
+server accepted — so a crash after acceptance leaves `sending`, never a silent
+re-send. `sent_at` is stamped only when every row is `sent`; a claim still
+unsent after the stale window belongs to a dead worker and can be taken over.
 
 Named topic groups (V3 F2) are read back from `topic_clusters`, never computed
 here: the worker already spent the embedding and naming calls, so rendering a
@@ -340,13 +343,107 @@ def recipients_for(db: Session, company_id: UUID) -> list[str]:
     ) or company_settings.team_emails(db, company_id)
 
 
+PRE_DATA_PHASE = "pre_data"
+UNKNOWN_PHASE = "unknown"
+
+
+def _pre_data_failures() -> tuple[type[BaseException], ...]:
+    """The exception types D-1 proved happen before the server took a body.
+
+    `ConnectionErrors` is fastapi-mail's wrapper (a refused connect, a greeting
+    timeout, a login failure) and `SMTPRecipientsRefused` is the server's reply
+    to `RCPT`. They are imported lazily, like `services/mail.py`, so importing
+    this module never depends on the mail stack.
+    """
+    try:
+        from aiosmtplib.errors import SMTPRecipientsRefused
+        from fastapi_mail.errors import ConnectionErrors
+    except Exception:  # pragma: no cover - the mail stack ships with the app
+        return ()
+    return (ConnectionErrors, SMTPRecipientsRefused)
+
+
+def classify_recipient_failure(exc: BaseException) -> tuple[str, str]:
+    """D-1: the state and `last_error` a failed send leaves on its row.
+
+    A provable pre-`DATA` failure leaves the row `pending`, so the next digest
+    hour retries it; everything else — including an in-exchange timeout, which
+    raises the same class before and after `DATA` — leaves it `sending`, the
+    detected loss only an operator may replay. The class name is recorded, never
+    the address or the body.
+    """
+    if isinstance(exc, _pre_data_failures()):
+        return "pending", f"phase={PRE_DATA_PHASE} class={type(exc).__name__}"
+    return "sending", f"phase={UNKNOWN_PHASE} class={type(exc).__name__}"
+
+
+def _claim_recipient_rows(
+    db: Session, company_id: UUID, period_start: datetime, recipients: list[str]
+) -> list[models.DigestRecipient]:
+    """Stage 0 step 4: one `pending` row per recipient, inserted once.
+
+    The rows are written once per period. A stale-claim takeover finds the
+    previous worker's set already in place and reuses it, because a `sent` row
+    has had its address cleared: re-resolving the recipients would insert a
+    second row for someone who already received the digest and mail them again.
+    The rows — not the claim — are the concurrency truth, which is why the loop
+    never refreshes `digest_log.updated_at` as a heartbeat.
+    """
+    existing = (
+        db.query(models.DigestRecipient)
+        .filter(
+            models.DigestRecipient.company_id == company_id,
+            models.DigestRecipient.period_start == period_start,
+        )
+        .all()
+    )
+    if existing:
+        return existing
+    for address in recipients:
+        db.add(
+            models.DigestRecipient(
+                company_id=company_id,
+                period_start=period_start,
+                recipient=address,
+                state="pending",
+                attempt=0,
+            )
+        )
+    db.commit()
+    return (
+        db.query(models.DigestRecipient)
+        .filter(
+            models.DigestRecipient.company_id == company_id,
+            models.DigestRecipient.period_start == period_start,
+        )
+        .all()
+    )
+
+
+def _recipient_summary(rows: list[models.DigestRecipient]) -> dict:
+    """The counts every Stage 0 exit returns; `recipients` stays equal to `sent`."""
+    counts = Counter(row.state for row in rows)
+    sent = counts.get("sent", 0)
+    return {
+        "sent": sent,
+        "recipients": sent,
+        "pending": counts.get("pending", 0),
+        "sending": counts.get("sending", 0),
+        "dead": counts.get("dead", 0),
+    }
+
+
 def period_settled(
     db: Session, company_id: UUID, period_start: datetime, stale_before: datetime
 ) -> bool:
-    """True when this period was sent, or is claimed by a live worker.
+    """True when this period needs no new job.
 
-    The scheduler asks before enqueueing: a settled period needs no job, while a
-    claim from a dead worker (no heartbeat since `stale_before`) does.
+    D-2 settles the period on the rows: once at least one `digest_recipients`
+    row exists and none is `pending`, no automatic work is left — the remaining
+    `sending`/`dead` rows belong to the operator — so the hourly loop stops. A
+    period with no row at all reads unsettled and the stale-claim takeover is
+    what recovers it (rule 3), while a claim younger than `stale_before` is
+    still its live worker's job.
     """
     existing = (
         db.query(models.DigestLog)
@@ -359,6 +456,17 @@ def period_settled(
     if existing is None:
         return False
     if existing.sent_at is not None:
+        return True
+    states = [
+        state
+        for (state,) in db.query(models.DigestRecipient.state)
+        .filter(
+            models.DigestRecipient.company_id == company_id,
+            models.DigestRecipient.period_start == period_start,
+        )
+        .all()
+    ]
+    if states and "pending" not in states:
         return True
     heartbeat = existing.updated_at or existing.created_at
     if heartbeat is not None and heartbeat.tzinfo is None:
@@ -422,11 +530,16 @@ async def send_period(
     period_end: datetime,
     stale_before: datetime,
 ) -> dict:
-    """Claim, build, render and email one digest period.
+    """Claim, build, render and email one digest period, one row per recipient.
 
-    Returns `{"status": "sent" | "skipped" | "empty" | "failed", ...}`. A
-    company with no activity releases its claim and sends nothing, so a quiet
-    week never leaves a permanently-stuck row.
+    Stage 0 writes the state D-1 and D-2 are phrased in: a row per resolved
+    recipient (`pending`), a commit to `sending` **before** each SMTP call, then
+    `sent` with the address cleared — or `last_error` and the state D-1 gives
+    that failure. The claim survives every send attempt, and the exits are D-2's
+    four: `sent` (every row delivered), `partial` with `retry: true` (a
+    `pending` row remains for the next digest hour), `partial` with
+    `retry: false` (only `sending`/`dead` left, the operator's), and the
+    zero-recipient `skipped`. `empty` and a lost claim keep their old writes.
     """
     claim = claim_period(db, company_id, period_start, period_end, stale_before)
     if claim is None:
@@ -452,14 +565,22 @@ async def send_period(
 
     recipients = recipients_for(db, company_id)
     if not recipients:
+        # Resolved before any row exists, so releasing the claim orphans nothing.
         db.delete(claim)
         db.commit()
         return {
             "status": "skipped",
+            "sent": 0,
+            "recipients": 0,
+            "pending": 0,
+            "sending": 0,
+            "dead": 0,
+            "retry": False,
             "reason": "no recipients configured",
             "period_start": period_start.isoformat(),
         }
 
+    rows = _claim_recipient_rows(db, company_id, period_start, recipients)
     name = company_name(db, company_id)
     subject = (
         f"{name or 'Your'} weekly digest "
@@ -467,29 +588,58 @@ async def send_period(
     )
     body = render_digest_html(data, name)
 
-    sent = 0
-    for recipient in recipients:
+    for row in rows:
+        if row.state != "pending":
+            continue
+        row.state = "sending"
+        row.attempt = (row.attempt or 0) + 1
+        # Committed before the call: a crash now leaves `sending`, not `pending`,
+        # so the next digest hour cannot mail this recipient a second time.
+        db.commit()
         try:
-            await send_email_async(recipient, subject, body)
-            sent += 1
+            await send_email_async(row.recipient, subject, body)
         except Exception as exc:
+            row.state, row.last_error = classify_recipient_failure(exc)
+            db.commit()
             # The recipient address and the digest body stay out of the line.
             log_exception(
                 "digest.recipient_failed", exc, company_id=str(company_id)
             )
-
-    if sent == 0:
-        # Nothing delivered: release the claim so the next tick can retry.
-        db.delete(claim)
+            continue
+        row.state = "sent"
+        row.recipient = None
+        row.last_error = None
         db.commit()
+
+    rows = (
+        db.query(models.DigestRecipient)
+        .filter(
+            models.DigestRecipient.company_id == company_id,
+            models.DigestRecipient.period_start == period_start,
+        )
+        .all()
+    )
+    summary = _recipient_summary(rows)
+
+    if summary["pending"]:
         return {
-            "status": "failed",
-            "reason": "every send failed",
+            "status": "partial",
+            **summary,
+            "retry": True,
+            "reason": "pending recipients retry at the next digest hour",
+            "period_start": period_start.isoformat(),
+        }
+    if summary["sent"] < len(rows):
+        return {
+            "status": "partial",
+            **summary,
+            "retry": False,
+            "reason": "operator replay required for sending/dead recipients",
             "period_start": period_start.isoformat(),
         }
 
     claim.sent_at = datetime.now(UTC)
-    claim.recipient_count = sent
+    claim.recipient_count = summary["sent"]
     db.commit()
 
     # Integration hook (F7): the digest really went out, so the owner's tools can
@@ -502,7 +652,7 @@ async def send_period(
         {
             "period_start": period_start.isoformat(),
             "period_end": period_end.isoformat(),
-            "recipients": sent,
+            "recipients": summary["sent"],
             "conversation_volume": data["conversation_volume"],
             "message_count": data["message_count"],
             "new_contacts": data["new_contacts"],
@@ -510,6 +660,7 @@ async def send_period(
     )
     return {
         "status": "sent",
-        "recipients": sent,
+        **summary,
+        "retry": False,
         "period_start": period_start.isoformat(),
     }
