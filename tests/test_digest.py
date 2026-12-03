@@ -6,6 +6,10 @@ period start makes the unique constraint stop matching, and a claim taken after
 the send lets two workers mail the same week.
 """
 
+import contextlib
+import importlib.util
+import io
+import pathlib
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -459,6 +463,8 @@ RECIPIENT_TABLES = [
     models.Company.__table__,
     models.DigestLog.__table__,
     models.DigestRecipient.__table__,
+    # The Stage 1 replay writes one audit row in the grant's own commit.
+    models.PlatformAuditLog.__table__,
 ]
 
 
@@ -783,6 +789,386 @@ class SendPeriodStageZeroTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.await_count, 1)
         self.assertEqual(send.await_args.args[0], "b@test")
         self.assertEqual(self.db.query(models.DigestRecipient).count(), 2)
+
+
+class RecipientReplayTests(unittest.IsolatedAsyncioTestCase):
+    """Stage 1: one row replayed, the grant audited before the send, the period
+    completed when it delivers the last outstanding row (D-2/D-3)."""
+
+    START = datetime(2026, 11, 9, tzinfo=UTC)
+    END = datetime(2026, 11, 16, tzinfo=UTC)
+
+    def setUp(self):
+        self.engine, self.db = _recipient_session()
+        self.Session = sessionmaker(bind=self.engine)
+        self.company = models.Company(name="Acme")
+        self.db.add(self.company)
+        self.db.commit()
+        self.db.add(
+            models.DigestLog(
+                company_id=self.company.id,
+                period_start=self.START,
+                period_end=self.END,
+                sent_at=None,
+                recipient_count=0,
+            )
+        )
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _payload(self):
+        return {
+            "company_id": str(self.company.id),
+            "period_start": self.START.isoformat(),
+            "period_end": self.END.isoformat(),
+            "conversation_volume": 1,
+            "message_count": 4,
+            "new_contacts": 0,
+            "feedback_up": 0,
+            "feedback_down": 0,
+            "top_topics": [],
+            "unanswered_questions": [],
+        }
+
+    def _row(self, state="sending", address="a@test", attempt=1):
+        row = models.DigestRecipient(
+            company_id=self.company.id,
+            period_start=self.START,
+            recipient=None if state == "sent" else address,
+            state=state,
+            attempt=attempt,
+        )
+        self.db.add(row)
+        self.db.commit()
+        return row
+
+    async def _replay(self, row_id, side_effect=None, **kwargs):
+        send = AsyncMock(side_effect=side_effect)
+        emit = AsyncMock()
+        with (
+            patch.object(digest, "build_digest", return_value=self._payload()),
+            patch.object(digest, "company_name", return_value="Acme"),
+            patch.object(digest, "send_email_async", new=send),
+            patch.object(digest, "emit_event_async", new=emit),
+        ):
+            result = await digest.replay_recipient(
+                self.db, row_id, actor="on-call SRE (OPS-12)", **kwargs
+            )
+        return result, send, emit
+
+    def _rows(self):
+        self.db.expire_all()
+        return self.db.query(models.DigestRecipient).all()
+
+    def _claim(self):
+        self.db.expire_all()
+        return self.db.query(models.DigestLog).one()
+
+    def _audits(self):
+        self.db.expire_all()
+        return self.db.query(models.PlatformAuditLog).all()
+
+    async def test_a_sending_row_is_sent_once_and_completes_the_period(self):
+        done = self._row("sent", attempt=1)
+        stuck = self._row("sending", "b@test", attempt=1)
+
+        result, send, emit = await self._replay(stuck.id)
+
+        self.assertEqual((result.outcome, result.period_completed), ("sent", True))
+        self.assertEqual((result.state_before, result.attempt_after), ("sending", 2))
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args[0], "b@test")
+        self.assertIn("weekly digest", send.await_args.args[1])
+        self.assertIn("Acme", send.await_args.args[2])
+        row = self.db.get(models.DigestRecipient, stuck.id)
+        self.assertEqual(row.state, "sent")
+        self.assertIsNone(row.recipient)
+        self.assertEqual(row.attempt, 2)
+        claim = self._claim()
+        self.assertIsNotNone(claim.sent_at)
+        self.assertEqual(claim.recipient_count, 2)
+        emit.assert_awaited_once()
+        self.assertEqual(emit.await_args.args[1], self.company.id)
+        self.assertEqual(emit.await_args.args[2], "digest.generated")
+        self.assertEqual(emit.await_args.args[3]["recipients"], 2)
+        self.assertEqual(self.db.get(models.DigestRecipient, done.id).state, "sent")
+
+    async def test_the_grant_and_its_audit_row_commit_before_the_send(self):
+        stuck = self._row("sending", "b@test", attempt=1)
+        seen = []
+
+        def observe(recipient, subject, body):
+            session = self.Session()
+            try:
+                row = session.query(models.DigestRecipient).one()
+                audits = session.query(models.PlatformAuditLog).all()
+                seen.append(
+                    (row.state, row.attempt, len(audits), audits[0].action)
+                )
+            finally:
+                session.close()
+
+        await self._replay(stuck.id, side_effect=observe)
+
+        # Committed, not merely flushed: a crash here still leaves the grant.
+        self.assertEqual(
+            seen, [("sending", 2, 1, "digest.recipient.replay")]
+        )
+
+    async def test_the_audit_names_the_row_and_never_the_address(self):
+        stuck = self._row("sending", "b@test", attempt=3)
+
+        await self._replay(stuck.id, reason="OPS-12: provider outage cleared")
+
+        audits = self._audits()
+        self.assertEqual(len(audits), 1)
+        audit = audits[0]
+        self.assertEqual(audit.action, "digest.recipient.replay")
+        self.assertEqual(audit.target_type, "digest_recipients")
+        self.assertEqual(audit.target_id, str(stuck.id))
+        self.assertEqual(audit.actor_label, "on-call SRE (OPS-12)")
+        detail = audit.detail
+        self.assertEqual(detail["state_before"], "sending")
+        self.assertEqual((detail["attempt_before"], detail["attempt_after"]), (3, 4))
+        self.assertTrue(detail["rebuilt"])
+        self.assertEqual(detail["outcome"], "granted")
+        self.assertEqual(detail["reason"], "OPS-12: provider outage cleared")
+        self.assertNotIn("b@test", str(detail))
+
+    async def test_a_failure_leaves_the_state_d1_gives_and_one_audit_row(self):
+        stuck = self._row("sending", "b@test", attempt=1)
+
+        async def deliver(recipient, subject, body):
+            raise RuntimeError("timed out after DATA")
+
+        result, _, emit = await self._replay(stuck.id, side_effect=deliver)
+
+        self.assertEqual((result.outcome, result.period_completed), ("sending", False))
+        row = self.db.get(models.DigestRecipient, stuck.id)
+        self.assertEqual(row.state, "sending")
+        self.assertEqual(row.last_error, "phase=unknown class=RuntimeError")
+        self.assertEqual(row.attempt, 2)
+        self.assertIsNone(self._claim().sent_at)
+        emit.assert_not_awaited()
+        # The grant is the audit row; the outcome is not written back into it.
+        self.assertEqual(len(self._audits()), 1)
+
+    async def test_a_pre_data_failure_leaves_the_row_pending(self):
+        from fastapi_mail.errors import ConnectionErrors
+
+        stuck = self._row("sending", "b@test", attempt=1)
+
+        async def deliver(recipient, subject, body):
+            raise ConnectionErrors("connection refused")
+
+        result, _, _ = await self._replay(stuck.id, side_effect=deliver)
+
+        self.assertEqual(result.outcome, "pending")
+        row = self.db.get(models.DigestRecipient, stuck.id)
+        self.assertEqual(row.state, "pending")
+        self.assertEqual(row.last_error, "phase=pre_data class=ConnectionErrors")
+
+    async def test_a_pending_or_sent_row_is_refused_without_a_write(self):
+        pending = self._row("pending", "a@test", attempt=0)
+        sent = self._row("sent", attempt=1)
+
+        for row, state in ((pending, "pending"), (sent, "sent")):
+            with self.subTest(state=state):
+                with self.assertRaises(digest.RecipientReplayRefused) as caught:
+                    await self._replay(row.id)
+                self.assertEqual(caught.exception.state, state)
+                self.assertEqual(
+                    self.db.get(models.DigestRecipient, row.id).state, state
+                )
+        self.assertEqual(self._audits(), [])
+
+    async def test_a_missing_row_and_an_expired_period_are_refused(self):
+        with self.assertRaises(LookupError):
+            await self._replay(uuid4())
+
+        stuck = self._row("sending", "b@test", attempt=1)
+        with self.assertRaises(digest.RecipientReplayRefused) as caught:
+            await self._replay(
+                stuck.id, now=self.START + timedelta(days=31)
+            )
+        self.assertIn("DELIVERY_RETENTION_DAYS", caught.exception.reason)
+        self.assertEqual(
+            self.db.get(models.DigestRecipient, stuck.id).state, "sending"
+        )
+        self.assertEqual(self._audits(), [])
+
+    async def test_a_dead_row_needs_a_reason(self):
+        dead = self._row("dead", "b@test", attempt=4)
+
+        with self.assertRaises(ValueError):
+            await self._replay(dead.id)
+        self.assertEqual(self.db.get(models.DigestRecipient, dead.id).state, "dead")
+        self.assertEqual(self._audits(), [])
+
+        result, send, _ = await self._replay(dead.id, reason="OPS-12 restored")
+        self.assertEqual(result.outcome, "sent")
+        self.assertEqual(result.attempt_before, 4)
+        self.assertEqual(result.attempt_after, 5)
+        send.assert_awaited_once()
+
+    async def test_a_replay_requires_an_actor(self):
+        stuck = self._row("sending", "b@test", attempt=1)
+
+        with self.assertRaises(ValueError):
+            await digest.replay_recipient(self.db, stuck.id, actor="  ")
+
+        self.assertEqual(
+            self.db.get(models.DigestRecipient, stuck.id).state, "sending"
+        )
+        self.assertEqual(self._audits(), [])
+
+    async def test_a_period_with_a_pending_row_is_not_stamped(self):
+        self._row("sent", attempt=1)
+        self._row("pending", "c@test", attempt=0)
+        stuck = self._row("sending", "b@test", attempt=1)
+
+        result, _, emit = await self._replay(stuck.id)
+
+        self.assertFalse(result.period_completed)
+        self.assertIsNone(self._claim().sent_at)
+        emit.assert_not_awaited()
+
+
+_SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "jobs.py"
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_file_location("jobs_cli_digest", _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RecipientReplayCliTests(unittest.TestCase):
+    """`scripts/jobs.py recipients|replay-recipient` over SQLite."""
+
+    START = datetime(2026, 11, 9, tzinfo=UTC)
+    END = datetime(2026, 11, 16, tzinfo=UTC)
+
+    def setUp(self):
+        self.engine, self.db = _recipient_session()
+        self.Session = sessionmaker(bind=self.engine)
+        self.company = models.Company(name="Acme")
+        self.db.add(self.company)
+        self.db.commit()
+        self.db.add(
+            models.DigestLog(
+                company_id=self.company.id,
+                period_start=self.START,
+                period_end=self.END,
+                sent_at=None,
+                recipient_count=0,
+            )
+        )
+        self.db.commit()
+        self.cli = _load_cli()
+        patcher = patch.object(self.cli, "SessionLocal", self.Session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _row(self, state="sending", address="b@test", attempt=1):
+        row = models.DigestRecipient(
+            company_id=self.company.id,
+            period_start=self.START,
+            recipient=None if state == "sent" else address,
+            state=state,
+            attempt=attempt,
+        )
+        self.db.add(row)
+        self.db.commit()
+        return row
+
+    def _run(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.cli.main(list(argv))
+        return code, out.getvalue()
+
+    def test_the_cli_lists_a_stuck_row_and_prints_its_address(self):
+        row = self._row("sending", "b@test")
+
+        code, output = self._run("recipients", "--state", "sending")
+
+        self.assertEqual(code, 0)
+        self.assertIn("1 digest recipient row(s)", output)
+        self.assertIn(str(row.id), output)
+        self.assertIn("b@test", output)
+        self.assertIn("attempt 1", output)
+
+    def test_the_cli_replays_a_sending_row_and_completes_the_period(self):
+        self._row("sent", attempt=1)
+        stuck = self._row("sending", "b@test")
+        send = AsyncMock()
+
+        with (
+            patch.object(
+                digest,
+                "build_digest",
+                return_value={
+                    "period_start": self.START.isoformat(),
+                    "period_end": self.END.isoformat(),
+                    "conversation_volume": 0,
+                    "message_count": 0,
+                    "new_contacts": 0,
+                    "feedback_up": 0,
+                    "feedback_down": 0,
+                    "top_topics": [],
+                    "unanswered_questions": [],
+                },
+            ),
+            patch.object(digest, "company_name", return_value="Acme"),
+            patch.object(digest, "send_email_async", new=send),
+            patch.object(digest, "emit_event_async", new=AsyncMock()),
+        ):
+            code, output = self._run(
+                "replay-recipient",
+                "--row-id",
+                str(stuck.id),
+                "--actor",
+                "on-call SRE",
+                "--reason",
+                "OPS-12",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("sending -> sent", output)
+        self.assertIn("period completed", output)
+        send.assert_awaited_once()
+
+    def test_the_cli_refuses_pending_and_a_dead_row_without_a_reason(self):
+        pending = self._row("pending", "a@test", attempt=0)
+        dead = self._row("dead", "b@test", attempt=4)
+
+        code, output = self._run(
+            "replay-recipient", "--row-id", str(pending.id), "--actor", "ops"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("refused", output)
+        self.assertEqual(
+            self.db.get(models.DigestRecipient, pending.id).state, "pending"
+        )
+
+        code, output = self._run(
+            "replay-recipient", "--row-id", str(dead.id), "--actor", "ops"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("reason is required", output)
+        self.assertEqual(self.db.get(models.DigestRecipient, dead.id).state, "dead")
+        self.assertEqual(
+            self.db.query(models.PlatformAuditLog).count(), 0
+        )
 
 
 if __name__ == "__main__":

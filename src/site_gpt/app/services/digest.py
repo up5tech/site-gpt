@@ -24,14 +24,15 @@ otherwise the term counts stay the answer. See `_topic_groups`.
 import html
 import re
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
 from site_gpt.app import models
-from site_gpt.app.core.config import FRONTEND_URL
-from site_gpt.app.services import company_settings
+from site_gpt.app.core.config import DELIVERY_RETENTION_DAYS, FRONTEND_URL
+from site_gpt.app.services import company_settings, platform
 from site_gpt.app.services.integrations import emit_event_async
 from site_gpt.app.services.mail import send_email_async
 
@@ -664,3 +665,234 @@ async def send_period(
         "retry": False,
         "period_start": period_start.isoformat(),
     }
+
+
+class RecipientReplayRefused(Exception):
+    """A row that may not be replayed, and the state that refused it."""
+
+    def __init__(self, state: str | None, reason: str):
+        super().__init__(reason)
+        self.state = state
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class RecipientReplayResult:
+    """What one recipient replay did, for the operator CLI to print."""
+
+    row_id: str
+    company_id: str
+    period_start: str
+    state_before: str
+    attempt_before: int
+    attempt_after: int
+    outcome: str
+    period_completed: bool
+
+
+# D-3: `sending` is the case the path exists for, `dead` is replayable with a
+# reason. `pending` belongs to the next digest hour and `sent` is delivered.
+REPLAYABLE_STATES = ("sending", "dead")
+
+
+async def replay_recipient(
+    db: Session,
+    row_id: UUID | str,
+    *,
+    actor: str,
+    reason: str | None = None,
+    now: datetime | None = None,
+    retention_days: int | None = None,
+) -> RecipientReplayResult:
+    """One operator-authorized send taken from a row that already has an outcome.
+
+    Stage 1 of V6-20a (D-3). This is not a job replay: it needs no lease, no
+    `job_queue` row and no handler, because the row itself is the state. The
+    order is the contract:
+
+    1. lock the row and refuse without a write unless it is `sending` or `dead`;
+    2. rebuild the message from the period — the body is not stored — and record
+       in the audit that it was rebuilt;
+    3. move the row to `sending`, raise `attempt` and write the one
+       `digest.recipient.replay` audit row in **one commit before** the send, so
+       a crash mid-replay still leaves the grant recorded;
+    4. send once, then stamp `sent` and clear the address, or record D-1's state
+       and `last_error`;
+    5. stamp `digest_log.sent_at`/`recipient_count` and emit `digest.generated`
+       when this row was the last outstanding one and nothing is `pending` —
+       exactly what a full delivery does (D-2).
+
+    The address and the body stay out of the audit and the log; the CLI prints
+    the address to the operator only.
+    """
+    if not str(actor or "").strip():
+        raise ValueError("actor is required")
+    # The CLI passes the id it printed, so accept its text form too.
+    try:
+        row_id = row_id if isinstance(row_id, UUID) else UUID(str(row_id))
+    except ValueError as exc:
+        raise LookupError(f"{row_id} is not a row id") from exc
+    row = (
+        db.query(models.DigestRecipient)
+        .filter(models.DigestRecipient.id == row_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if row is None:
+        raise LookupError(f"no digest_recipients row {row_id}")
+    state_before = row.state
+    if state_before not in REPLAYABLE_STATES:
+        raise RecipientReplayRefused(
+            state_before,
+            f"state {state_before!r} is not replayable (pending belongs to the "
+            "next digest hour, sent is already delivered)",
+        )
+    if not row.recipient:
+        raise RecipientReplayRefused(
+            state_before, "the row has no address to send to"
+        )
+    if state_before == "dead" and not str(reason or "").strip():
+        raise ValueError("a reason is required to replay a dead row")
+
+    clock = now or datetime.now(UTC)
+    if clock.tzinfo is None:
+        clock = clock.replace(tzinfo=UTC)
+    window = DELIVERY_RETENTION_DAYS if retention_days is None else retention_days
+    period_start = row.period_start
+    if period_start.tzinfo is None:
+        period_start = period_start.replace(tzinfo=UTC)
+    if window and period_start < clock - timedelta(days=window):
+        raise RecipientReplayRefused(
+            state_before,
+            f"period is older than DELIVERY_RETENTION_DAYS ({window})",
+        )
+
+    claim = (
+        db.query(models.DigestLog)
+        .filter(
+            models.DigestLog.company_id == row.company_id,
+            models.DigestLog.period_start == row.period_start,
+        )
+        .first()
+    )
+    if claim is None:
+        raise LookupError("the period has no digest_log claim to rebuild from")
+
+    # Rebuilt before the flip, so a build failure leaves the row untouched.
+    data = build_digest(db, row.company_id, row.period_start, claim.period_end)
+    name = company_name(db, row.company_id)
+    subject = f"{name or 'Your'} weekly digest ({period_start.date().isoformat()})"
+    body = render_digest_html(data, name)
+    address = row.recipient
+    attempt_before = row.attempt or 0
+
+    row.state = "sending"
+    row.attempt = attempt_before + 1
+    row.updated_at = clock
+    platform.record_audit(
+        db,
+        action="digest.recipient.replay",
+        target_type="digest_recipients",
+        target_id=str(row.id),
+        actor_label=str(actor).strip(),
+        detail={
+            "company_id": str(row.company_id),
+            "period_start": period_start.isoformat(),
+            "state_before": state_before,
+            "attempt_before": attempt_before,
+            "attempt_after": attempt_before + 1,
+            "rebuilt": True,
+            "reason": str(reason).strip() if reason else None,
+            # Append-only and written before the send: the result lands on the
+            # row and in the failure log, never by rewriting this audit row.
+            "outcome": "granted",
+        },
+        commit=False,
+    )
+    # The grant and its audit row commit together, before the SMTP call.
+    db.commit()
+
+    try:
+        await send_email_async(address, subject, body)
+    except Exception as exc:
+        row.state, row.last_error = classify_recipient_failure(exc)
+        db.commit()
+        log_exception(
+            "digest.recipient_replay_failed", exc, company_id=str(row.company_id)
+        )
+        return RecipientReplayResult(
+            row_id=str(row.id),
+            company_id=str(row.company_id),
+            period_start=period_start.isoformat(),
+            state_before=state_before,
+            attempt_before=attempt_before,
+            attempt_after=attempt_before + 1,
+            outcome=row.state,
+            period_completed=False,
+        )
+
+    row.state = "sent"
+    row.recipient = None
+    row.last_error = None
+    db.commit()
+
+    completed = _complete_replayed_period(
+        db, row.company_id, row.period_start, claim
+    )
+    if completed:
+        await emit_event_async(
+            db,
+            row.company_id,
+            "digest.generated",
+            {
+                "period_start": period_start.isoformat(),
+                "period_end": claim.period_end.isoformat(),
+                "recipients": completed,
+                "conversation_volume": data["conversation_volume"],
+                "message_count": data["message_count"],
+                "new_contacts": data["new_contacts"],
+            },
+        )
+    return RecipientReplayResult(
+        row_id=str(row.id),
+        company_id=str(row.company_id),
+        period_start=period_start.isoformat(),
+        state_before=state_before,
+        attempt_before=attempt_before,
+        attempt_after=attempt_before + 1,
+        outcome="sent",
+        period_completed=bool(completed),
+    )
+
+
+def _complete_replayed_period(
+    db: Session,
+    company_id: UUID,
+    period_start: datetime,
+    claim: models.DigestLog,
+) -> int | None:
+    """Stamp a period this replay finished; the sent count, else None.
+
+    D-2: `sent_at` only when every row is `sent`, and never while a row is
+    `pending` — the next digest hour owns that one. D-3: a replay that delivers
+    the last outstanding row completes the period and emits the same event a
+    normal full delivery does, so a period finished by hand never reads as
+    undelivered while the gate calls it settled.
+    """
+    states = [
+        state
+        for (state,) in db.query(models.DigestRecipient.state)
+        .filter(
+            models.DigestRecipient.company_id == company_id,
+            models.DigestRecipient.period_start == period_start,
+        )
+        .all()
+    ]
+    if not states or any(state != "sent" for state in states):
+        return None
+    if claim.sent_at is not None:
+        return None
+    claim.sent_at = datetime.now(UTC)
+    claim.recipient_count = len(states)
+    db.commit()
+    return len(states)
