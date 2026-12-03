@@ -22,6 +22,7 @@ from sqlalchemy.pool import StaticPool
 
 from site_gpt.app import models
 from site_gpt.app.api import digest as digest_api
+from site_gpt.app.core import telemetry
 from site_gpt.app.db.base import Base
 from site_gpt.app.schemas.digest import DigestSendResult
 from site_gpt.app.services import digest, topics
@@ -479,6 +480,103 @@ def _recipient_session():
     return engine, sessionmaker(bind=engine)()
 
 
+class AttemptCeilingTests(unittest.IsolatedAsyncioTestCase):
+    """D-2 rule (5): the pre-DATA retry stops at `SEND_ATTEMPT_CEILING` (`dead`)."""
+
+    START = datetime(2026, 11, 9, tzinfo=UTC)
+    END = datetime(2026, 11, 16, tzinfo=UTC)
+
+    def setUp(self):
+        self.engine, self.db = _recipient_session()
+        self.company = models.Company(name="Acme")
+        self.db.add(self.company)
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _payload(self):
+        return {
+            "period_start": self.START.isoformat(),
+            "period_end": self.END.isoformat(),
+            "conversation_volume": 1,
+            "message_count": 4,
+            "new_contacts": 0,
+            "feedback_up": 0,
+            "feedback_down": 0,
+            "top_topics": [],
+            "unanswered_questions": [],
+        }
+
+    async def _hour(self, side_effect):
+        """One digest hour: the stale claim is taken over and `pending` rows go."""
+        with (
+            patch.object(digest, "recipients_for", return_value=["a@test"]),
+            patch.object(digest, "build_digest", return_value=self._payload()),
+            patch.object(digest, "company_name", return_value="Acme"),
+            patch.object(digest, "send_email_async", new=AsyncMock(side_effect=side_effect)),
+            patch.object(digest, "emit_event_async", new=AsyncMock()),
+        ):
+            result = await digest.send_period(
+                self.db,
+                self.company.id,
+                self.START,
+                self.END,
+                datetime.now(UTC) + timedelta(hours=1),
+            )
+        self.db.expire_all()
+        return result, self.db.query(models.DigestRecipient).one()
+
+    async def test_a_pre_data_failure_goes_dead_at_the_ceiling(self):
+        from fastapi_mail.errors import ConnectionErrors
+
+        async def refuse(recipient, subject, body):
+            raise ConnectionErrors("connection refused")
+
+        for used in range(1, digest.SEND_ATTEMPT_CEILING):
+            result, row = await self._hour(refuse)
+            self.assertEqual((row.state, row.attempt), ("pending", used))
+            self.assertEqual(result["retry"], True)
+
+        result, row = await self._hour(refuse)
+
+        self.assertEqual(row.state, "dead")
+        self.assertEqual(row.attempt, digest.SEND_ATTEMPT_CEILING)
+        # D-1's classification still labels the failure; only the retry stops.
+        self.assertEqual(row.last_error, "phase=pre_data class=ConnectionErrors")
+        # No `pending` row left: D-2 settles the period and does not re-queue it.
+        self.assertEqual(
+            (result["status"], result["retry"], result["dead"]),
+            ("partial", False, 1),
+        )
+
+    async def test_an_unknown_phase_failure_stays_sending_at_the_ceiling(self):
+        # D-1 says an in-exchange failure is `sending`; nothing retries it
+        # automatically at any count, so the ceiling does not turn it `dead`.
+        self.db.add(
+            models.DigestRecipient(
+                company_id=self.company.id,
+                period_start=self.START,
+                recipient="a@test",
+                state="pending",
+                attempt=digest.SEND_ATTEMPT_CEILING - 1,
+            )
+        )
+        self.db.commit()
+
+        async def stall(recipient, subject, body):
+            raise RuntimeError("timed out after DATA")
+
+        result, row = await self._hour(stall)
+
+        self.assertEqual(row.state, "sending")
+        self.assertEqual(row.attempt, digest.SEND_ATTEMPT_CEILING)
+        self.assertEqual(
+            (result["status"], result["retry"]), ("partial", False)
+        )
+
+
 class PeriodSettledTests(unittest.TestCase):
     """D-2: the re-queue gate reads the recipient rows, not only the claim."""
 
@@ -589,7 +687,7 @@ class SendPeriodStageZeroTests(unittest.IsolatedAsyncioTestCase):
             "unanswered_questions": [],
         }
 
-    async def _send(self, recipients, side_effect=None):
+    async def _send(self, recipients, side_effect=None, stale_before=None):
         send = AsyncMock(side_effect=side_effect)
         emit = AsyncMock()
         with (
@@ -604,7 +702,7 @@ class SendPeriodStageZeroTests(unittest.IsolatedAsyncioTestCase):
                 self.company.id,
                 self.START,
                 self.END,
-                datetime.now(UTC) - timedelta(hours=1),
+                stale_before or datetime.now(UTC) - timedelta(hours=1),
             )
         return result, send, emit
 
@@ -1059,6 +1157,226 @@ def _load_cli():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class DigestSendUnknownTests(unittest.TestCase):
+    """Stage 0, item 5: `digest.send_unknown` counts stuck `sending` rows.
+
+    `sending` is the normal state of a row while its SMTP call runs, so only
+    rows older than `SEND_UNKNOWN_AFTER` are the detected loss an operator
+    replays — and the view never carries an address.
+    """
+
+    NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+    def setUp(self):
+        self.engine, self.db = _recipient_session()
+        self.company = models.Company(name="Acme")
+        self.db.add(self.company)
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _row(
+        self, state, *, hours_ago, address="b@test", attempt=1, period_start=None
+    ):
+        row = models.DigestRecipient(
+            company_id=self.company.id,
+            period_start=period_start or datetime(2026, 11, 30, tzinfo=UTC),
+            recipient=None if state == "sent" else address,
+            state=state,
+            attempt=attempt,
+        )
+        self.db.add(row)
+        self.db.commit()
+        # `updated_at` is set on insert; backdate it to the pre-send flip.
+        row.updated_at = self.NOW - timedelta(hours=hours_ago)
+        self.db.commit()
+        return row
+
+    def test_only_sending_rows_past_the_threshold_are_unknown(self):
+        self._row("sending", hours_ago=7, address="old@test")
+        self._row("sending", hours_ago=1, address="fresh@test")
+        self._row("pending", hours_ago=9, address="p@test")
+        self._row("sent", hours_ago=9)
+        self._row("dead", hours_ago=9, address="d@test")
+
+        view = digest.send_unknown_snapshot(self.db, now=self.NOW)
+
+        self.assertTrue(view["ok"])
+        self.assertEqual(view["sending"], 2)
+        self.assertEqual(view["unknown"], 1)
+        self.assertEqual(view["threshold_seconds"], 6 * 3600)
+        self.assertEqual(view["oldest_unknown_age_seconds"], 7 * 3600)
+        # A dead row is not part of `unknown` (it is not in flight at all) but
+        # it is counted, because nothing will send it again.
+        self.assertEqual(view["dead"], 1)
+        self.assertEqual(view["oldest_dead_age_seconds"], 9 * 3600)
+
+    def test_the_oldest_rows_are_named_without_the_address(self):
+        oldest = self._row("sending", hours_ago=9, address="a@test", attempt=2)
+        next_one = self._row("sending", hours_ago=7, address="b@test", attempt=3)
+        self._row("sending", hours_ago=6.5, address="c@test")
+
+        view = digest.send_unknown_snapshot(self.db, now=self.NOW, sample=2)
+
+        self.assertEqual(view["unknown"], 3)
+        self.assertEqual(
+            [
+                (row["id"], row["attempt"], row["age_seconds"])
+                for row in view["unknown_rows"]
+            ],
+            [
+                (str(oldest.id), 2, 9 * 3600.0),
+                (str(next_one.id), 3, 7 * 3600.0),
+            ],
+        )
+        self.assertNotIn("a@test", str(view))
+
+    def test_rows_past_the_replay_window_are_silent_not_counted(self):
+        # Nothing purges `digest_recipients` (B4) and replay refuses a period
+        # past `DELIVERY_RETENTION_DAYS`, so a row that old must not page.
+        self._row("sending", hours_ago=7, address="inside@test", attempt=2)
+        self._row(
+            "sending",
+            hours_ago=7,
+            address="outside@test",
+            attempt=5,
+            period_start=self.NOW - timedelta(days=40),
+        )
+        self._row(
+            "dead",
+            hours_ago=7,
+            address="dead-outside@test",
+            period_start=self.NOW - timedelta(days=45),
+        )
+
+        view = digest.send_unknown_snapshot(self.db, now=self.NOW)
+
+        self.assertEqual(view["replay_window_days"], digest.DELIVERY_RETENTION_DAYS)
+        self.assertEqual(view["sending"], 1)
+        self.assertEqual(view["unknown"], 1)
+        self.assertEqual([row["attempt"] for row in view["unknown_rows"]], [2])
+        self.assertEqual(view["dead"], 0)
+        self.assertIsNone(view["oldest_dead_age_seconds"])
+
+    def test_an_unreadable_database_is_reported_not_raised(self):
+        db = MagicMock()
+        db.query.side_effect = RuntimeError("database is gone")
+
+        view = digest.send_unknown_snapshot(db, now=self.NOW)
+
+        self.assertFalse(view["ok"])
+        self.assertEqual(view["unknown"], 0)
+        self.assertEqual(view["unknown_rows"], [])
+
+
+class DigestSendUnknownAlertTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+    def _snapshot(self, view):
+        return telemetry.build_snapshot(
+            db_ok=True,
+            redis={
+                "ok": True,
+                "heartbeat_age_seconds": 5.0,
+                "heartbeat_loops": ["queue"],
+                "queue_depth": 0,
+                "queue_age_seconds": None,
+                "job_failures": 0,
+                "workers": [],
+                "workers_live": 0,
+                "durability": {"ok": True, "problems": []},
+            },
+            api={"requests": 0, "errors_5xx": 0, "error_rate": 0.0},
+            digest=view,
+            now=self.NOW,
+        )
+
+    def _codes(self, snapshot):
+        return [alert["code"] for alert in snapshot["alerts"]]
+
+    def test_a_stuck_recipient_raises_one_warning_with_its_age(self):
+        snapshot = self._snapshot(
+            {
+                "ok": True,
+                "sending": 3,
+                "unknown": 2,
+                "oldest_unknown_age_seconds": 32400.0,
+                "threshold_seconds": 21600,
+                "unknown_rows": [],
+            }
+        )
+
+        alerts = [
+            alert
+            for alert in snapshot["alerts"]
+            if alert["code"] == "digest.send_unknown"
+        ]
+
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["severity"], "warning")
+        self.assertEqual(alerts[0]["evidence"]["unknown"], 2)
+        self.assertEqual(
+            alerts[0]["evidence"]["oldest_unknown_age_seconds"], 32400.0
+        )
+        self.assertEqual(alerts[0]["evidence"]["threshold_seconds"], 21600)
+        self.assertEqual(
+            snapshot["thresholds"]["digest_send_unknown_seconds"], 21600
+        )
+
+    def test_a_dead_recipient_raises_its_own_warning(self):
+        snapshot = self._snapshot(
+            {
+                "ok": True,
+                "sending": 0,
+                "unknown": 0,
+                "oldest_unknown_age_seconds": None,
+                "threshold_seconds": 21600,
+                "unknown_rows": [],
+                "dead": 1,
+                "oldest_dead_age_seconds": 3600.0,
+            }
+        )
+
+        alerts = [
+            alert
+            for alert in snapshot["alerts"]
+            if alert["code"] == "digest.dead_recipients"
+        ]
+
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["severity"], "warning")
+        self.assertEqual(alerts[0]["evidence"]["dead"], 1)
+        self.assertEqual(alerts[0]["evidence"]["oldest_dead_age_seconds"], 3600.0)
+
+    def test_in_flight_sends_and_an_unreadable_view_do_not_alert(self):
+        for view in (
+            {
+                "ok": True,
+                "sending": 4,
+                "unknown": 0,
+                "oldest_unknown_age_seconds": None,
+                "threshold_seconds": 21600,
+                "unknown_rows": [],
+            },
+            {"ok": False, "sending": 0, "unknown": 0, "unknown_rows": []},
+        ):
+            with self.subTest(view=view):
+                self.assertEqual(self._codes(self._snapshot(view)), [])
+
+    def test_a_snapshot_without_the_view_still_builds(self):
+        snapshot = telemetry.build_snapshot(
+            db_ok=True,
+            redis={"ok": False},
+            api={"requests": 0, "errors_5xx": 0, "error_rate": 0.0},
+            now=self.NOW,
+        )
+
+        self.assertNotIn("digest", snapshot)
+        self.assertNotIn("digest_send_unknown_seconds", snapshot["thresholds"])
 
 
 class RecipientReplayCliTests(unittest.TestCase):

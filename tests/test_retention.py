@@ -44,6 +44,8 @@ TABLES = [
     models.TopicClusterRun.__table__,
     # Inbox metadata (M9): expires with the newest message it describes.
     models.Conversation.__table__,
+    # V6-20a (B4): the delivery window, not the company's visitor-data policy.
+    models.DigestRecipient.__table__,
 ]
 
 
@@ -1129,6 +1131,89 @@ class TopicClusterInvalidationTests(unittest.TestCase):
         )
 
         self.assertEqual(deleted["topic_clusters"], 1)
+
+
+class DigestRecipientPurgeTests(unittest.TestCase):
+    """B4: a recipient row goes with the delivery window, policy or not.
+
+    `purge_company` only runs for companies with a `retention_days` policy, so the
+    address and the `dead` state have to expire globally. The window is also the
+    replay one: every row deleted here was already unreplayable.
+    """
+
+    def setUp(self):
+        self.engine, self.db = _session()
+        # No `Setting` row: this company has no visitor-data policy, which is the
+        # case `purge_company` would never reach.
+        self.company = _company(self.db)
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def _row(self, *, days_ago, state="dead", address="b@test"):
+        created = NOW - timedelta(days=days_ago)
+        row = models.DigestRecipient(
+            company_id=self.company.id,
+            period_start=created,
+            recipient=address,
+            state=state,
+            created_at=created,
+        )
+        self.db.add(row)
+        self.db.commit()
+        return row
+
+    def test_a_row_past_the_window_is_deleted_with_its_address(self):
+        # The id is read before the purge: the batch commit expires the instance.
+        old_id = self._row(days_ago=31, address="old@test").id
+
+        removed = retention.purge_digest_recipients(self.db, now=NOW)
+
+        self.assertEqual(removed, 1)
+        self.assertIsNone(self.db.get(models.DigestRecipient, old_id))
+
+    def test_a_row_inside_the_replay_window_survives(self):
+        waiting_id = self._row(days_ago=29, address="waiting@test").id
+
+        removed = retention.purge_digest_recipients(self.db, now=NOW)
+
+        self.assertEqual(removed, 0)
+        self.assertIsNotNone(self.db.get(models.DigestRecipient, waiting_id))
+
+    def test_the_cutoff_row_itself_survives(self):
+        boundary_id = self._row(days_ago=retention.DELIVERY_RETENTION_DAYS).id
+
+        removed = retention.purge_digest_recipients(self.db, now=NOW)
+
+        self.assertEqual(removed, 0)
+        self.assertIsNotNone(self.db.get(models.DigestRecipient, boundary_id))
+
+    def test_every_state_expires_the_same_way(self):
+        for state in ("pending", "sending", "sent", "dead"):
+            self._row(days_ago=40, state=state, address=f"{state}@test")
+
+        removed = retention.purge_digest_recipients(self.db, now=NOW)
+
+        self.assertEqual(removed, 4)
+        self.assertEqual(self.db.query(models.DigestRecipient).count(), 0)
+
+    def test_rows_are_deleted_in_bounded_batches(self):
+        for index in range(5):
+            self._row(days_ago=40, address=f"old{index}@test")
+
+        removed = retention.purge_digest_recipients(self.db, now=NOW, batch_size=2)
+
+        self.assertEqual(removed, 5)
+        self.assertEqual(self.db.query(models.DigestRecipient).count(), 0)
+
+    def test_zero_days_never_deletes(self):
+        self._row(days_ago=400, address="old@test")
+
+        removed = retention.purge_digest_recipients(self.db, 0, now=NOW)
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(self.db.query(models.DigestRecipient).count(), 1)
 
 
 class UploadDeleteEventTests(unittest.TestCase):

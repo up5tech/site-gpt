@@ -25,6 +25,10 @@ The rules this module holds:
   under `uploads/`, so deleting the row without the bytes would leave personal data
   on disk with nothing tracking it. The file is removed after the batch commits, and
   a missing or unremovable file never stops the purge.
+* digest recipient rows expire on the **delivery** window, not the company's
+  visitor-data policy: their address and their `dead` state are bounded even for a
+  company with no policy, and a row still inside the replay window is never
+  deleted (see `purge_digest_recipients`).
 """
 
 import logging
@@ -38,6 +42,7 @@ from sqlalchemy.orm import Session
 from site_gpt.app import models
 from site_gpt.app.services import company_settings
 
+from site_gpt.app.core.config import DELIVERY_RETENTION_DAYS
 from site_gpt.app.core.logging import log_event, log_exception
 
 # A policy longer than ten years is a typo, not a policy; clamping keeps a bad
@@ -151,6 +156,35 @@ def delete_in_batches(
         if len(ids) < batch_size:
             break
     return deleted
+
+
+def purge_digest_recipients(
+    db: Session,
+    days: int = DELIVERY_RETENTION_DAYS,
+    *,
+    now: datetime | None = None,
+    batch_size: int = RETENTION_BATCH_SIZE,
+) -> int:
+    """Delete `digest_recipients` rows past the delivery window (V6-20a, B4).
+
+    Global rather than per company: `purge_company` runs only for companies with a
+    `retention_days` policy, so a company without one would otherwise keep every
+    recipient address and every `dead` row for ever. The window is
+    `DELIVERY_RETENTION_DAYS` — the delivery retention, not the visitor-data
+    policy — and it is the same one `replay_recipient` refuses on, so a row an
+    operator could still replay is never deleted here: `created_at` is the send
+    attempt that wrote the row and is never earlier than its `period_start`.
+    `idx_digest_recipients_created_at` is the index this filter walks.
+    """
+    cutoff = cutoff_for(days, now)
+    if cutoff is None:
+        return 0
+    return delete_in_batches(
+        db,
+        models.DigestRecipient,
+        [models.DigestRecipient.created_at < cutoff],
+        max(1, int(batch_size or 0)),
+    )
 
 
 def _attachment_scope(db: Session, company_id: UUID, cutoff: datetime):

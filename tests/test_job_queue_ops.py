@@ -12,7 +12,9 @@ What is pinned here:
 * `evaluate` raises `queue.dead_rows` (warning) and `queue.lease_expired`
   (critical) from that view, and says nothing when it is clean or unreadable;
 * the endpoint carries the view and its alerts, so the operator does not need a
-  log to see that a job stopped (R5's visibility clause).
+  log to see that a job stopped (R5's visibility clause);
+* the same endpoint carries V6-20a's `digest.send_unknown` view for recipients
+  stuck in `sending` (its own cases are in `tests/test_digest.py`).
 """
 
 import unittest
@@ -326,6 +328,49 @@ class OpsStatusRouteTests(unittest.TestCase):
 
         alerts = [a for a in response.json()["alerts"] if a["code"] == "queue.lease_expired"]
         self.assertEqual(alerts[0]["severity"], "critical")
+
+    def test_the_endpoint_carries_the_stuck_recipient_view(self):
+        view = {
+            "ok": True,
+            "sending": 2,
+            "unknown": 1,
+            "oldest_unknown_age_seconds": 25200.0,
+            "threshold_seconds": 21600,
+            "unknown_rows": [
+                {
+                    "id": "c0ffee00-0000-4000-8000-000000000001",
+                    "company_id": "c0ffee00-0000-4000-8000-000000000002",
+                    "period_start": "2026-11-24T00:00:00+00:00",
+                    "attempt": 1,
+                    "age_seconds": 25200.0,
+                }
+            ],
+        }
+        with (
+            patch.object(ops, "OPS_STATUS_TOKEN", "right-token"),
+            patch.object(
+                ops.telemetry, "redis_snapshot", AsyncMock(return_value=CLEAN_REDIS)
+            ),
+            patch.object(ops.telemetry, "fleet_window", AsyncMock(return_value={"ok": False})),
+            patch.object(ops, "redis_durability", AsyncMock(return_value={"ok": True, "problems": []})),
+            patch.object(
+                ops.job_queue,
+                "queue_snapshot",
+                MagicMock(return_value={"ok": True, "dead": 0, "stuck": 0}),
+            ),
+            patch.object(
+                ops.digest, "send_unknown_snapshot", MagicMock(return_value=view)
+            ),
+        ):
+            response = self._get()
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["digest"], view)
+        alert = [a for a in body["alerts"] if a["code"] == "digest.send_unknown"][0]
+        self.assertEqual(alert["evidence"]["unknown"], 1)
+        self.assertEqual(body["thresholds"]["digest_send_unknown_seconds"], 21600)
+        self.assertNotIn("recipient", view["unknown_rows"][0])
 
 
 if __name__ == "__main__":

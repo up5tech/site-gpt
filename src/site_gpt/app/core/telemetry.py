@@ -635,6 +635,43 @@ def evaluate(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 )
             )
 
+    # V6-20a Stage 0, item 5: a digest recipient row stuck in `sending` past its
+    # threshold. The mail may or may not have arrived, nothing resends it
+    # automatically, and only an operator replay clears it — so it pages even
+    # while Redis is down, because the rows live in the database.
+    digest_rows = snapshot.get("digest") or {}
+    if digest_rows.get("ok"):
+        unknown = int(digest_rows.get("unknown") or 0)
+        if unknown:
+            alerts.append(
+                _alert(
+                    "digest.send_unknown",
+                    "warning",
+                    "Digest recipients have been stuck in sending past their "
+                    "threshold: the mail may or may not have arrived, and only "
+                    "an operator replay can resolve the row.",
+                    unknown=unknown,
+                    oldest_unknown_age_seconds=digest_rows.get(
+                        "oldest_unknown_age_seconds"
+                    ),
+                    threshold_seconds=digest_rows.get("threshold_seconds"),
+                )
+            )
+        dead = int(digest_rows.get("dead") or 0)
+        if dead:
+            alerts.append(
+                _alert(
+                    "digest.dead_recipients",
+                    "warning",
+                    "Digest recipients stopped at their attempt ceiling: nothing "
+                    "will send them again and only an operator replay can.",
+                    dead=dead,
+                    oldest_dead_age_seconds=digest_rows.get(
+                        "oldest_dead_age_seconds"
+                    ),
+                )
+            )
+
     api = snapshot.get("api") or {}
     fleet = api.get("fleet") or {}
     # V6-23: the fleet's sum when the buckets could be read, this instance's
@@ -670,14 +707,16 @@ def build_snapshot(
     api: dict[str, Any] | None = None,
     fleet: dict[str, Any] | None = None,
     queue: dict[str, Any] | None = None,
+    digest: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """The operator snapshot: inputs, thresholds and the alerts they raise.
 
     `api` is this process's window; `fleet` (V6-23) is the replicas' sum and
     rides inside it, so a reader sees the detail and the number the alert used
-    side by side. `queue` is the durable `job_queue` view (V6-20), absent from a
-    producer that has not read the rows.
+    side by side. `queue` is the durable `job_queue` view (V6-20) and `digest`
+    the per-recipient view (V6-20a), both absent from a producer that has not
+    read the rows.
     """
     moment = now or datetime.now(UTC)
     local_api = dict(api or request_window())
@@ -691,6 +730,8 @@ def build_snapshot(
     }
     if queue is not None:
         snapshot["job_queue"] = queue
+    if digest is not None:
+        snapshot["digest"] = digest
     snapshot["alerts"] = evaluate(snapshot)
     snapshot["thresholds"] = {
         "worker_heartbeat_stale_seconds": WORKER_HEARTBEAT_STALE_SECONDS,
@@ -704,6 +745,10 @@ def build_snapshot(
         "api_error_rate_min_requests": API_ERROR_RATE_MIN_REQUESTS,
         "api_error_rate_window_seconds": API_ERROR_RATE_WINDOW_SECONDS,
     }
+    if digest is not None and digest.get("threshold_seconds") is not None:
+        snapshot["thresholds"]["digest_send_unknown_seconds"] = digest[
+            "threshold_seconds"
+        ]
     return snapshot
 
 

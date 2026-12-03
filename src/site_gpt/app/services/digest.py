@@ -26,8 +26,10 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from site_gpt.app import models
@@ -524,6 +526,159 @@ def claim_period(
     return existing
 
 
+# Stage 0, item 5: a row `sending` for longer than this is a detected loss. The
+# SMTP exchange settles in seconds, so six hours means a crash or a hung worker,
+# and nothing resends it automatically — an operator replay does. A module
+# constant, like `ingest_claim.STUCK_INGEST_AFTER`, because the window follows
+# from the send path rather than from deployment policy (settled 2026-12-03).
+SEND_UNKNOWN_AFTER = timedelta(hours=6)
+
+# How many of the oldest stuck rows the ops snapshot names.
+SEND_UNKNOWN_SAMPLE = 5
+
+# D-2 rule (5), settled 2026-12-03: a provable pre-DATA failure is retryable at
+# the next digest hour (D-1's `pending`), but only to this many sends. D9's
+# "1 attempt per period" describes the job; applied to a row it would park the
+# first failure `dead` and throw away D-1's retry, so the row gets its own, larger
+# ceiling. Past it the row is `dead`: no further automatic send, and D-3's
+# audited replay is the only way on. A `sending` outcome is unaffected — nothing
+# retries it automatically at any attempt count.
+SEND_ATTEMPT_CEILING = 3
+
+
+def _age_seconds(value: Any, now: datetime) -> float | None:
+    """Seconds since `value`; None when the query returned no timestamp."""
+    if not isinstance(value, datetime):
+        return None
+    moment = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return max(0.0, (now - moment).total_seconds())
+
+
+def send_unknown_snapshot(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    threshold: timedelta = SEND_UNKNOWN_AFTER,
+    sample: int = SEND_UNKNOWN_SAMPLE,
+    retention_days: int | None = None,
+) -> dict[str, Any]:
+    """The `digest.send_unknown` view `GET /api/ops/status` serves (item 5).
+
+    A row stuck in `sending` means the mail may or may not have arrived: D9 §8.7
+    stamps before the send, so nothing resends it automatically and only the
+    operator's per-recipient replay clears it. `sending` counts every in-flight
+    row — the normal case while a digest is running — while `unknown` counts the
+    ones older than `threshold`, which is the count that pages. `unknown_rows`
+    names the oldest few (id, company, period, attempt, age); the address and
+    `last_error` stay in the row and the CLI, never in this snapshot.
+
+    `dead` counts rows that used up `SEND_ATTEMPT_CEILING` (or were left behind
+    some other way): nothing will send them again, and D-2 keeps the period from
+    re-queueing while they exist, so that count is the page too.
+
+    Every count and age here is scoped to rows an operator could still replay:
+    `replay_recipient` refuses a period older than `DELIVERY_RETENTION_DAYS`
+    (D9 §8.5) and nothing purges this table yet (B4), so an unscoped count would
+    latch on the first dead row and page for ever. Rows outside the window are
+    silent on this view, not deleted; `replay_window_days` says which window was
+    applied.
+
+    Like `job_queue.queue_snapshot`, this is best-effort: an unreadable database
+    returns `ok: False` rather than raising, so the rest of the snapshot lives.
+    """
+    clock = now or datetime.now(UTC)
+    if clock.tzinfo is None:
+        clock = clock.replace(tzinfo=UTC)
+    cutoff = clock - threshold
+    window = DELIVERY_RETENTION_DAYS if retention_days is None else retention_days
+    # The same period test `replay_recipient` applies: a row older than the
+    # window cannot be replayed, so it must not page.
+    replayable = (
+        (models.DigestRecipient.period_start >= clock - timedelta(days=window),)
+        if window
+        else ()
+    )
+    snapshot: dict[str, Any] = {
+        "ok": False,
+        "sending": 0,
+        "unknown": 0,
+        "oldest_unknown_age_seconds": None,
+        "threshold_seconds": threshold.total_seconds(),
+        "replay_window_days": window,
+        "unknown_rows": [],
+        "dead": 0,
+        "oldest_dead_age_seconds": None,
+    }
+    sending_state = models.DigestRecipient.state == "sending"
+    dead_state = models.DigestRecipient.state == "dead"
+    stuck = (
+        sending_state,
+        models.DigestRecipient.updated_at <= cutoff,
+        *replayable,
+    )
+    try:
+        sending = (
+            db.query(func.count())
+            .select_from(models.DigestRecipient)
+            .filter(sending_state, *replayable)
+            .scalar()
+        )
+        unknown = (
+            db.query(func.count())
+            .select_from(models.DigestRecipient)
+            .filter(*stuck)
+            .scalar()
+        )
+        oldest = (
+            db.query(func.min(models.DigestRecipient.updated_at))
+            .filter(*stuck)
+            .scalar()
+        )
+        dead = (
+            db.query(func.count())
+            .select_from(models.DigestRecipient)
+            .filter(dead_state, *replayable)
+            .scalar()
+        )
+        oldest_dead = (
+            db.query(func.min(models.DigestRecipient.updated_at))
+            .filter(dead_state, *replayable)
+            .scalar()
+        )
+        stuck_rows = (
+            db.query(models.DigestRecipient)
+            .filter(*stuck)
+            # Oldest first: the longest-unresolved recipient is the one to replay.
+            .order_by(models.DigestRecipient.updated_at.asc())
+            .limit(max(0, int(sample)))
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - a snapshot reports, it never raises
+        return snapshot
+
+    snapshot.update(
+        ok=True,
+        sending=int(sending or 0),
+        unknown=int(unknown or 0),
+        oldest_unknown_age_seconds=_age_seconds(oldest, clock),
+        dead=int(dead or 0),
+        oldest_dead_age_seconds=_age_seconds(oldest_dead, clock),
+        unknown_rows=[
+            {
+                "id": str(row.id),
+                "company_id": str(row.company_id),
+                "period_start": (
+                    row.period_start.isoformat() if row.period_start else None
+                ),
+                "attempt": int(row.attempt or 0),
+                "age_seconds": _age_seconds(row.updated_at, clock),
+            }
+            for row in stuck_rows
+        ],
+    )
+    return snapshot
+
+
 async def send_period(
     db: Session,
     company_id: UUID,
@@ -541,6 +696,10 @@ async def send_period(
     `pending` row remains for the next digest hour), `partial` with
     `retry: false` (only `sending`/`dead` left, the operator's), and the
     zero-recipient `skipped`. `empty` and a lost claim keep their old writes.
+
+    D-2 rule (5): `attempt` rises before every send and the retry is bounded —
+    a provable pre-DATA failure leaves `pending` only while the row is under
+    `SEND_ATTEMPT_CEILING`, and `dead` once it has used them up.
     """
     claim = claim_period(db, company_id, period_start, period_end, stale_before)
     if claim is None:
@@ -601,6 +760,11 @@ async def send_period(
             await send_email_async(row.recipient, subject, body)
         except Exception as exc:
             row.state, row.last_error = classify_recipient_failure(exc)
+            # D-2 rule (5): the retryable state stops at the ceiling. The row is
+            # `dead` — the period settles as partial with `retry: false` and the
+            # operator's replay (D-3) is the only way to try again.
+            if row.state == "pending" and row.attempt >= SEND_ATTEMPT_CEILING:
+                row.state = "dead"
             db.commit()
             # The recipient address and the digest body stay out of the line.
             log_exception(

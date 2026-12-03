@@ -14,6 +14,8 @@ here are additive, as D8 requires. The split exists so an orchestrator can tell
 
 `GET /api/ops/status` is the operator view: worker heartbeat age, queue depth
 and age, the durable `job_queue` state (a `dead` or stuck row, V6-20), the
+digest recipients stuck in `sending` past their threshold and the ones `dead`
+at their attempt ceiling, both inside the replay window (V6-20a), the
 job-failure count, this process's 5xx window and the resulting alerts.
 It is not a tenant feature: the route answers 404 unless `OPS_STATUS_TOKEN` is
 set, and then requires that token (`X-Ops-Token`) compared in constant time.
@@ -28,7 +30,7 @@ from sqlalchemy.orm import Session
 from site_gpt.app.core import telemetry
 from site_gpt.app.core.config import OPS_STATUS_TOKEN
 from site_gpt.app.db.session import get_db
-from site_gpt.app.services import job_queue
+from site_gpt.app.services import digest, job_queue
 from site_gpt.app.services.redis import (
     durability as redis_durability,
     get_client,
@@ -99,6 +101,11 @@ async def ops_status(
         # lease, and how long each has waited. Read from the database, so a row
         # is visible without a log and without the worker reporting it.
         queue=job_queue.queue_snapshot(db),
+        # V6-20a Stage 0, items 5 and D-2 (5): the rows D9 §8.7 stamps before the
+        # send. A row past the threshold is a detected loss and a `dead` row used
+        # up its attempts; both are the operator's, not a retry —
+        # `scripts/jobs.py recipients` names them.
+        digest=digest.send_unknown_snapshot(db),
     )
     # Operator data, never cached by a proxy or the browser.
     response.headers["Cache-Control"] = "no-store"

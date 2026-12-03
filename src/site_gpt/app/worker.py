@@ -705,6 +705,21 @@ def purge_expired_audit_logs() -> int:
         db.close()
 
 
+def purge_expired_digest_recipients() -> int:
+    """Delete digest recipient rows past the delivery window (V6-20a, B4).
+
+    Global for the same reason the audit purge is: only companies with a
+    `retention_days` policy are queued for `purge_company`, so an address (or a
+    `dead` row) must not outlive the window `replay_recipient` refuses on just
+    because its company has no policy.
+    """
+    db = SessionLocal()
+    try:
+        return retention.purge_digest_recipients(db)
+    finally:
+        db.close()
+
+
 async def retention_loop():
     """Wake every RETENTION_CHECK_SECONDS and queue the daily purges."""
     while True:
@@ -721,6 +736,12 @@ async def retention_loop():
                 log_event("audit.purged", rows=removed)
         except Exception as e:
             log_exception("audit.purge_failed", e)
+        try:
+            removed = purge_expired_digest_recipients()
+            if removed:
+                log_event("digest.recipients_purged", rows=removed)
+        except Exception as e:
+            log_exception("digest.recipients_purge_failed", e)
 
 
 async def handle_digest(data):

@@ -354,11 +354,17 @@ the default for every company created before the setting existed). The worker
 queues one purge per such company daily (`RETENTION_CHECK_SECONDS`), and the purge
 deletes rows **strictly older than** `now - retention_days` from `chat_messages`,
 `chat_feedback`, `handoff_requests`, `contacts` and `digest_log`, always through
-that company's websites. Deletion is hard, like the erasure endpoints, and runs in
+that company's websites. **`digest_recipients` is the exception** (V6-20a, B4): it
+expires on the delivery window, `DELIVERY_RETENTION_DAYS` (30), for every company
+whether or not it has a policy, because it holds a recipient address and a `dead`
+row that the per-recipient replay refuses past that window; the same retention
+tick deletes rows whose `created_at` is past it, through `delete_in_batches`, and
+never touches a row still inside the replay window. Deletion is hard, like the erasure endpoints, and runs in
 bounded batches (`RETENTION_BATCH_SIZE`, 1000 rows per statement, each committed
 separately) so a large tenant cannot hold one long transaction. Each of those
 tables carries a `(website_id, created_at)` index (`(company_id, created_at)` for
-`digest_log`) so a batch is an index scan rather than a full-table one.
+`digest_log`, `created_at` for `digest_recipients`) so a batch is an index scan
+rather than a full-table one.
 
 **Derived cluster data (V3 F2).** `topic_clusters` and `topic_cluster_runs` are
 comparably sensitive to the questions they summarise, so they are handled by the
