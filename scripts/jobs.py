@@ -207,7 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         "--actor", required=True, help="who is replaying (audited)"
     )
     replay_recipient.add_argument(
-        "--reason", help="why (required for a dead row, always audited)"
+        "--reason",
+        required=True,
+        help="why (required for every replay, audited)",
     )
     replay_recipient.set_defaults(func=cmd_replay_recipient)
 

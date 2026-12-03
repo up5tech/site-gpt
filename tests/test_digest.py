@@ -896,6 +896,20 @@ class RecipientReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(emit.await_args.args[3]["recipients"], 2)
         self.assertEqual(self.db.get(models.DigestRecipient, done.id).state, "sent")
 
+    async def test_the_period_stamp_uses_the_replay_clock(self):
+        # One invocation carries one "now": the flip, the audit row and the
+        # period stamp must not disagree because the wall clock moved.
+        self._row("sent", attempt=1)
+        stuck = self._row("sending", "b@test", attempt=1)
+        clock = self.START + timedelta(days=2, hours=3)
+
+        result, _, _ = await self._replay(stuck.id, now=clock)
+
+        self.assertTrue(result.period_completed)
+        stamp = self._claim().sent_at
+        self.assertIsNotNone(stamp)
+        self.assertEqual(stamp.replace(tzinfo=None), clock.replace(tzinfo=None))
+
     async def test_the_grant_and_its_audit_row_commit_before_the_send(self):
         stuck = self._row("sending", "b@test", attempt=1)
         seen = []
@@ -1147,12 +1161,20 @@ class RecipientReplayCliTests(unittest.TestCase):
         self.assertIn("period completed", output)
         send.assert_awaited_once()
 
-    def test_the_cli_refuses_pending_and_a_dead_row_without_a_reason(self):
+    def test_the_cli_requires_a_reason_and_refuses_pending(self):
         pending = self._row("pending", "a@test", attempt=0)
         dead = self._row("dead", "b@test", attempt=4)
 
+        # Every replay is reasoned, not only a `dead` row: D-3 records the
+        # operator's judgment in the audit, so the CLI cannot let it default.
         code, output = self._run(
-            "replay-recipient", "--row-id", str(pending.id), "--actor", "ops"
+            "replay-recipient",
+            "--row-id",
+            str(pending.id),
+            "--actor",
+            "ops",
+            "--reason",
+            "OPS-12",
         )
         self.assertEqual(code, 1)
         self.assertIn("refused", output)
@@ -1160,11 +1182,17 @@ class RecipientReplayCliTests(unittest.TestCase):
             self.db.get(models.DigestRecipient, pending.id).state, "pending"
         )
 
-        code, output = self._run(
-            "replay-recipient", "--row-id", str(dead.id), "--actor", "ops"
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("reason is required", output)
+        # Omitting it is the parser's refusal, before a session is opened.
+        err = io.StringIO()
+        with (
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            self.cli.main(
+                ["replay-recipient", "--row-id", str(dead.id), "--actor", "ops"]
+            )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--reason", err.getvalue())
         self.assertEqual(self.db.get(models.DigestRecipient, dead.id).state, "dead")
         self.assertEqual(
             self.db.query(models.PlatformAuditLog).count(), 0

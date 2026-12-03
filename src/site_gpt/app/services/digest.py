@@ -837,7 +837,7 @@ async def replay_recipient(
     db.commit()
 
     completed = _complete_replayed_period(
-        db, row.company_id, row.period_start, claim
+        db, row.company_id, row.period_start, claim, clock
     )
     if completed:
         await emit_event_async(
@@ -870,6 +870,7 @@ def _complete_replayed_period(
     company_id: UUID,
     period_start: datetime,
     claim: models.DigestLog,
+    now: datetime,
 ) -> int | None:
     """Stamp a period this replay finished; the sent count, else None.
 
@@ -878,6 +879,10 @@ def _complete_replayed_period(
     the last outstanding row completes the period and emits the same event a
     normal full delivery does, so a period finished by hand never reads as
     undelivered while the gate calls it settled.
+
+    `now` is the replay's own clock, the one its flip and its audit row carry:
+    one invocation must not read two different "now"s, so the stamp never asks
+    the wall clock again.
     """
     states = [
         state
@@ -892,7 +897,7 @@ def _complete_replayed_period(
         return None
     if claim.sent_at is not None:
         return None
-    claim.sent_at = datetime.now(UTC)
+    claim.sent_at = now
     claim.recipient_count = len(states)
     db.commit()
     return len(states)
