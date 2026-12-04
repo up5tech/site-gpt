@@ -577,5 +577,88 @@ class HandleTopicClustersTests(unittest.TestCase):
         db.close.assert_called_once()
 
 
+def _one_tick():
+    """An `asyncio.sleep` that lets one loop pass run, then ends the loop."""
+    calls = {"count": 0}
+
+    async def sleep(_seconds):
+        calls["count"] += 1
+        if calls["count"] > 1:
+            raise asyncio.CancelledError
+
+    return sleep
+
+
+class RetentionPurgeWiringTests(unittest.TestCase):
+    """B4's purge is wired into the tick, and its wrapper owns one session.
+
+    `tests/test_retention.py` covers the delete itself; what was untested is the
+    scheduling: the retention tick has to call the purge even for a company with
+    no policy (which is why it is global), and the wrapper has to close the
+    session it opened, on the success path and on a failure.
+    """
+
+    def _tick(self, purge):
+        with (
+            patch.object(worker, "enqueue_due_retention", AsyncMock(return_value=[])),
+            patch.object(worker, "purge_expired_audit_logs", MagicMock(return_value=0)),
+            patch.object(worker, "purge_expired_digest_recipients", purge),
+            patch.object(worker.asyncio, "sleep", _one_tick()),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(worker.retention_loop())
+
+    def test_the_tick_calls_the_purge_and_logs_its_row_count(self):
+        purge = MagicMock(return_value=3)
+
+        with self.assertLogs("site_gpt.app", level="INFO") as captured:
+            self._tick(purge)
+
+        purge.assert_called_once_with()
+        record = next(
+            row
+            for row in captured.records
+            if row.getMessage() == "digest.recipients_purged"
+        )
+        self.assertEqual(record.fields["rows"], 3)
+
+    def test_a_purge_failure_is_logged_and_does_not_end_the_tick(self):
+        purge = MagicMock(side_effect=RuntimeError("database is gone"))
+
+        with self.assertLogs("site_gpt.app", level="ERROR") as captured:
+            self._tick(purge)
+
+        self.assertIn(
+            "digest.recipients_purge_failed",
+            [row.getMessage() for row in captured.records],
+        )
+
+    def test_the_wrapper_uses_one_session_and_closes_it(self):
+        db = MagicMock()
+        purge = MagicMock(return_value=4)
+
+        with patch.object(worker, "SessionLocal", return_value=db), patch.object(
+            worker.retention, "purge_digest_recipients", purge
+        ):
+            removed = worker.purge_expired_digest_recipients()
+
+        self.assertEqual(removed, 4)
+        purge.assert_called_once_with(db)
+        db.close.assert_called_once_with()
+
+    def test_the_wrapper_closes_its_session_when_the_purge_fails(self):
+        db = MagicMock()
+
+        with patch.object(worker, "SessionLocal", return_value=db), patch.object(
+            worker.retention,
+            "purge_digest_recipients",
+            MagicMock(side_effect=RuntimeError("database is gone")),
+        ):
+            with self.assertRaises(RuntimeError):
+                worker.purge_expired_digest_recipients()
+
+        db.close.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()
