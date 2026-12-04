@@ -574,7 +574,15 @@ def send_unknown_snapshot(
 
     `dead` counts rows that used up `SEND_ATTEMPT_CEILING` (or were left behind
     some other way): nothing will send them again, and D-2 keeps the period from
-    re-queueing while they exist, so that count is the page too.
+    re-queueing while they exist, so that count is the page too. Its age is
+    measured from `period_start`, not `updated_at`: a dead row's `updated_at` is
+    when its last attempt failed, which moves on every write and says nothing
+    about how stale the undelivered report is, while the period is the clock the
+    replay actually lives on (`replay_recipient` refuses a period past
+    `DELIVERY_RETENTION_DAYS`). `oldest_dead_period_age_seconds` is therefore
+    directly comparable with `replay_window_days` — "the oldest dead period is
+    27 days old against a 30-day window" is a decision; `sending` rows keep
+    `updated_at`, because there the question is how long the send has hung.
 
     Every count and age here is scoped to rows an operator could still replay:
     `replay_recipient` refuses a period older than `DELIVERY_RETENTION_DAYS`
@@ -607,7 +615,7 @@ def send_unknown_snapshot(
         "replay_window_days": window,
         "unknown_rows": [],
         "dead": 0,
-        "oldest_dead_age_seconds": None,
+        "oldest_dead_period_age_seconds": None,
     }
     sending_state = models.DigestRecipient.state == "sending"
     dead_state = models.DigestRecipient.state == "dead"
@@ -640,8 +648,10 @@ def send_unknown_snapshot(
             .filter(dead_state, *replayable)
             .scalar()
         )
+        # The period, not `updated_at`: the dead row's own write only says when
+        # its last attempt failed. See the docstring.
         oldest_dead = (
-            db.query(func.min(models.DigestRecipient.updated_at))
+            db.query(func.min(models.DigestRecipient.period_start))
             .filter(dead_state, *replayable)
             .scalar()
         )
@@ -662,7 +672,7 @@ def send_unknown_snapshot(
         unknown=int(unknown or 0),
         oldest_unknown_age_seconds=_age_seconds(oldest, clock),
         dead=int(dead or 0),
-        oldest_dead_age_seconds=_age_seconds(oldest_dead, clock),
+        oldest_dead_period_age_seconds=_age_seconds(oldest_dead, clock),
         unknown_rows=[
             {
                 "id": str(row.id),

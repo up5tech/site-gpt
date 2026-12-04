@@ -664,10 +664,12 @@ def evaluate(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                     "digest.dead_recipients",
                     "warning",
                     "Digest recipients stopped at their attempt ceiling: nothing "
-                    "will send them again and only an operator replay can.",
+                    "will send them again and only an operator replay can. The "
+                    "age is the oldest dead row's period, against the replay "
+                    "window.",
                     dead=dead,
-                    oldest_dead_age_seconds=digest_rows.get(
-                        "oldest_dead_age_seconds"
+                    oldest_dead_period_age_seconds=digest_rows.get(
+                        "oldest_dead_period_age_seconds"
                     ),
                 )
             )

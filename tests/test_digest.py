@@ -1201,7 +1201,12 @@ class DigestSendUnknownTests(unittest.TestCase):
         self._row("sending", hours_ago=1, address="fresh@test")
         self._row("pending", hours_ago=9, address="p@test")
         self._row("sent", hours_ago=9)
-        self._row("dead", hours_ago=9, address="d@test")
+        self._row(
+            "dead",
+            hours_ago=9,
+            address="d@test",
+            period_start=self.NOW - timedelta(days=3),
+        )
 
         view = digest.send_unknown_snapshot(self.db, now=self.NOW)
 
@@ -1211,9 +1216,35 @@ class DigestSendUnknownTests(unittest.TestCase):
         self.assertEqual(view["threshold_seconds"], 6 * 3600)
         self.assertEqual(view["oldest_unknown_age_seconds"], 7 * 3600)
         # A dead row is not part of `unknown` (it is not in flight at all) but
-        # it is counted, because nothing will send it again.
+        # it is counted, because nothing will send it again — aged by its
+        # period, not by when its last attempt failed.
         self.assertEqual(view["dead"], 1)
-        self.assertEqual(view["oldest_dead_age_seconds"], 9 * 3600)
+        self.assertEqual(view["oldest_dead_period_age_seconds"], 3 * 86400)
+
+    def test_a_dead_rows_age_is_its_period_not_its_last_attempt(self):
+        # The row died one hour ago, but the report it carries is three weeks
+        # old and close to falling out of the replay window: that is the clock
+        # an operator decides on, so `updated_at` must not set it.
+        self._row(
+            "dead",
+            hours_ago=1,
+            address="stale@test",
+            period_start=self.NOW - timedelta(days=21),
+        )
+        # A newer dead row with a fresher period does not become the oldest.
+        self._row(
+            "dead",
+            hours_ago=48,
+            address="newer@test",
+            period_start=self.NOW - timedelta(days=2),
+        )
+
+        view = digest.send_unknown_snapshot(self.db, now=self.NOW)
+
+        self.assertEqual(view["dead"], 2)
+        self.assertEqual(view["oldest_dead_period_age_seconds"], 21 * 86400)
+        # The `sending` clock is unchanged: there `updated_at` is the question.
+        self.assertIsNone(view["oldest_unknown_age_seconds"])
 
     def test_the_oldest_rows_are_named_without_the_address(self):
         oldest = self._row("sending", hours_ago=9, address="a@test", attempt=2)
@@ -1260,7 +1291,7 @@ class DigestSendUnknownTests(unittest.TestCase):
         self.assertEqual(view["unknown"], 1)
         self.assertEqual([row["attempt"] for row in view["unknown_rows"]], [2])
         self.assertEqual(view["dead"], 0)
-        self.assertIsNone(view["oldest_dead_age_seconds"])
+        self.assertIsNone(view["oldest_dead_period_age_seconds"])
 
     def test_an_unreadable_database_is_reported_not_raised(self):
         db = MagicMock()
@@ -1337,7 +1368,7 @@ class DigestSendUnknownAlertTests(unittest.TestCase):
                 "threshold_seconds": 21600,
                 "unknown_rows": [],
                 "dead": 1,
-                "oldest_dead_age_seconds": 3600.0,
+                "oldest_dead_period_age_seconds": 3600.0,
             }
         )
 
@@ -1350,7 +1381,9 @@ class DigestSendUnknownAlertTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["severity"], "warning")
         self.assertEqual(alerts[0]["evidence"]["dead"], 1)
-        self.assertEqual(alerts[0]["evidence"]["oldest_dead_age_seconds"], 3600.0)
+        self.assertEqual(
+            alerts[0]["evidence"]["oldest_dead_period_age_seconds"], 3600.0
+        )
 
     def test_in_flight_sends_and_an_unreadable_view_do_not_alert(self):
         for view in (
