@@ -24,9 +24,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from site_gpt.app import models
+from site_gpt.app import models, worker
 from site_gpt.app.db.base import Base
-from site_gpt.app.services import digest
+from site_gpt.app.services import digest, job_queue
 from site_gpt.app.services.digest import RecipientReplayRefused
 
 RECIPIENTS = ["owner@example.com", "manager@example.com"]
@@ -38,6 +38,8 @@ TABLES = [
     models.DigestLog.__table__,
     models.DigestRecipient.__table__,
     models.PlatformAuditLog.__table__,
+    # The job replay a period can be re-armed from writes one dead row here.
+    models.JobQueue.__table__,
 ]
 
 
@@ -49,7 +51,11 @@ class CountingSink:
     drove against this mail stack (2026-12-02), minus the failure modes.
     """
 
-    def __init__(self):
+    def __init__(self, refuse_once=()):
+        #: Addresses refused at `RCPT` once, then accepted: a real pre-`DATA`
+        #: failure (D-1's `pending`) that the next digest hour can retry.
+        self.refuse_once = set(refuse_once)
+        self.refused: list[str] = []
         self.messages: list[dict] = []
         self.port = 0
         self._server: socketserver.ThreadingTCPServer | None = None
@@ -90,7 +96,12 @@ class CountingSink:
                         self._say("250 HELP")
                     elif verb == "RCPT":
                         recipient = rest.partition(":")[2].strip().strip("<>")
-                        self._say("250 2.1.5 ok")
+                        if recipient in outer.refuse_once:
+                            outer.refuse_once.discard(recipient)
+                            outer.refused.append(recipient)
+                            self._say("550 5.1.1 mailbox unavailable")
+                        else:
+                            self._say("250 2.1.5 ok")
                     elif verb == "DATA":
                         in_data = True
                         self._say("354 end with .")
@@ -142,7 +153,8 @@ class SmtpSinkTests(unittest.IsolatedAsyncioTestCase):
             poolclass=StaticPool,
         )
         Base.metadata.create_all(self.engine, tables=TABLES)
-        self.db = sessionmaker(bind=self.engine)()
+        self.Session = sessionmaker(bind=self.engine)
+        self.db = self.Session()
         self.company = models.Company(name="Acme")
         self.db.add(self.company)
         self.db.commit()
@@ -267,6 +279,121 @@ class SmtpSinkTests(unittest.IsolatedAsyncioTestCase):
                 reason="again",
             )
         self.assertEqual(len(self.sink.messages), 1)
+
+    async def test_the_next_digest_hour_finishes_only_the_pending_row(self):
+        """One refused `RCPT` leaves `pending`; the retry mails that row alone."""
+        refused = RECIPIENTS[1]
+        self.sink.refuse_once.add(refused)
+        stale = datetime.now(UTC) + timedelta(hours=1)
+
+        with patch.object(digest, "recipients_for", return_value=list(RECIPIENTS)):
+            first = await digest.send_period(
+                self.db, self.company.id, START, END, stale
+            )
+        self.db.expire_all()
+
+        # D-1: the server's `550` on `RCPT` is provably pre-`DATA`, so the row
+        # stays retryable and D-2's exit is `partial` with `retry: true`.
+        self.assertEqual(first["status"], "partial")
+        self.assertTrue(first["retry"])
+        self.assertEqual((first["sent"], first["pending"]), (1, 1))
+        self.assertEqual(self.sink.recipients(), [RECIPIENTS[0]])
+        self.assertEqual(self.sink.refused, [refused])
+        rows = {
+            row.recipient: row
+            for row in self.db.query(models.DigestRecipient).all()
+        }
+        self.assertEqual(rows[refused].state, "pending")
+        self.assertEqual(rows[refused].attempt, 1)
+        self.assertEqual(
+            rows[refused].last_error, "phase=pre_data class=SMTPRecipientsRefused"
+        )
+        self.assertIsNone(self.db.query(models.DigestLog).one().sent_at)
+
+        # The next digest hour takes the stale claim over and sends the one
+        # `pending` row; the row that already went is not mailed again.
+        with patch.object(digest, "recipients_for", return_value=list(RECIPIENTS)):
+            second = await digest.send_period(
+                self.db, self.company.id, START, END, stale
+            )
+        self.db.expire_all()
+
+        self.assertEqual(second["status"], "sent")
+        self.assertEqual(second["sent"], len(RECIPIENTS))
+        self.assertEqual(self.sink.recipients(), [RECIPIENTS[0], refused])
+        self.assertEqual(len(self.sink.messages), len(RECIPIENTS))
+        rows = self.db.query(models.DigestRecipient).all()
+        self.assertEqual({row.state for row in rows}, {"sent"})
+        self.assertEqual([row.recipient for row in rows], [None, None])
+        self.assertEqual(rows[0].attempt + rows[1].attempt, 3)  # one send, then two
+        self.assertIsNotNone(self.db.query(models.DigestLog).one().sent_at)
+
+    async def test_a_job_replay_does_not_re_send_rows_already_sent(self):
+        """Re-arming the dead digest job must deliver nothing a second time.
+
+        Two guards are exercised: the stamped claim refuses the period, and —
+        with the claim reopened, as an operator's partial-period replay would
+        leave it — the existing `sent` rows are reused and skipped.
+        """
+        stale = datetime.now(UTC) + timedelta(hours=1)
+        with patch.object(digest, "recipients_for", return_value=list(RECIPIENTS)):
+            await digest.send_period(self.db, self.company.id, START, END, stale)
+        self.assertEqual(len(self.sink.messages), len(RECIPIENTS))
+
+        payload = {
+            "type": "digest",
+            "company_id": str(self.company.id),
+            "period_start": START.isoformat(),
+            "period_end": END.isoformat(),
+        }
+        job = job_queue.enqueue(
+            self.db, "digest", f"company:{self.company.id}:{START.date()}", payload
+        ).job
+        claimed = job_queue.claim_next(self.db, "worker-1", now=datetime.now(UTC))
+        job_queue.fail(
+            self.db,
+            claimed.id,
+            RuntimeError("smtp down"),
+            owner="worker-1",
+            now=datetime.now(UTC),
+        )
+        job_id = job.id
+        job_queue.replay(
+            self.db, job_id, actor_label="ops@example.com", now=datetime.now(UTC)
+        )
+
+        with patch.object(worker, "SessionLocal", self.Session), patch.object(
+            digest, "recipients_for", return_value=list(RECIPIENTS)
+        ):
+            await worker.handle_digest(payload)
+        self.db.expire_all()
+
+        # The period's claim is stamped, so the replayed job sends nothing.
+        self.assertEqual(len(self.sink.messages), len(RECIPIENTS))
+        self.assertIsNotNone(self.db.query(models.DigestLog).one().sent_at)
+
+        # Reopen the claim (a partial period re-armed by hand) and run it again:
+        # the `sent` rows are reused, so still nothing is mailed.
+        claim = self.db.query(models.DigestLog).one()
+        claim.sent_at = None
+        claim.updated_at = datetime.now(UTC) - timedelta(days=2)
+        self.db.commit()
+
+        with patch.object(worker, "SessionLocal", self.Session), patch.object(
+            digest, "recipients_for", return_value=list(RECIPIENTS)
+        ):
+            await worker.handle_digest(payload)
+        self.db.expire_all()
+
+        self.assertEqual(len(self.sink.messages), len(RECIPIENTS))
+        self.assertEqual(
+            {row.state for row in self.db.query(models.DigestRecipient)},
+            {"sent"},
+        )
+        self.assertEqual(
+            [row.recipient for row in self.db.query(models.DigestRecipient)],
+            [None, None],
+        )
 
 
 if __name__ == "__main__":
