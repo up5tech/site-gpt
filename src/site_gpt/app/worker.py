@@ -1073,9 +1073,11 @@ async def handle_sitemap_scan(data):
     """Diff one website's sitemap and queue one ingest when something changed.
 
     The order is the safety property (D7): fetch first, and return before
-    touching any row when the fetch failed or came back empty — a transient 500
-    or an empty sitemap is not evidence that pages vanished. Only a fully
-    successful, non-empty fetch may add pages or retire vanished ones; retiring a
+    touching any row when the sitemap came back empty — an empty sitemap is not
+    evidence that pages vanished. A fetch that *fails* does not return at all:
+    it raises, so the queue records a failure and retries (V6-20 scenario 5 — a
+    sitemap unreachable for a week must not read as "nothing changed"). Only a
+    fully successful, non-empty fetch may add pages or retire vanished ones; retiring a
     page also deletes its document (the embeddings cascade), matching the admin
     page-delete semantics. Ingest is queued through `claim_ingest`, so a website
     already processing is skipped instead of double-crawled.
@@ -1112,9 +1114,14 @@ async def handle_sitemap_scan(data):
             log_event("sitemap.no_sitemap_url", website_id=str(website.id))
             return
 
-        # `extract_urls_from_sitemap` swallows fetch/parse errors and returns an
-        # empty list, which is exactly the fail-safe input this handler wants.
-        urls = extract_urls_from_sitemap(sitemap_url)
+        # Ask the fetcher to raise instead of its crawl-path default of an empty
+        # list: an unreachable sitemap is a job failure to retry, not a diff
+        # with no changes. An empty list returned here is a real, empty sitemap.
+        try:
+            urls = extract_urls_from_sitemap(sitemap_url, raise_on_error=True)
+        except Exception as e:  # noqa: BLE001 - the job's failure is the signal
+            log_exception("sitemap.fetch_failed", e, website_id=str(website.id))
+            raise
         if not urls:
             log_event("sitemap.nothing_changed", website_id=str(website.id))
             return

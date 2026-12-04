@@ -16,6 +16,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from site_gpt.app import models, worker
+from site_gpt.app.services import crawler
 from site_gpt.app.services import sitemap as sitemap_service
 from site_gpt.app.db.base import Base
 
@@ -145,16 +146,38 @@ class ScanFixture(unittest.TestCase):
 
 
 class SitemapScanFailSafeTests(ScanFixture):
-    def test_a_failed_fetch_changes_zero_rows(self):
+    def test_a_failed_fetch_fails_the_job_and_keeps_every_row(self):
+        """V6-20 scenario 5: an unreachable sitemap is not "nothing changed".
+
+        The shipped fetcher, not a stub: its crawl-path default swallows the
+        error and returns `[]`, which would settle the job `done` and never
+        retry. The handler has to ask for the raise.
+        """
         self.add_page("https://example.com/old")
         self.add_document("https://example.com/old")
+        enqueue = AsyncMock()
 
-        enqueue, claim = self.run_scan([])
+        with patch.object(worker, "SessionLocal", self.Session), patch.object(
+            worker, "extract_urls_from_sitemap", crawler.extract_urls_from_sitemap
+        ), patch.object(
+            crawler, "_safe_get", side_effect=ConnectionError("sitemap is down")
+        ), patch.object(worker, "enqueue_job", enqueue), patch.object(
+            worker, "claim_ingest", MagicMock()
+        ), self.assertLogs("site_gpt.app", level="WARNING") as captured:
+            with self.assertRaises(ConnectionError):
+                asyncio.run(
+                    worker.handle_sitemap_scan(
+                        {"type": "sitemap_scan", "website_id": str(self.site.id)}
+                    )
+                )
 
+        self.assertIn(
+            "sitemap.fetch_failed", [row.getMessage() for row in captured.records]
+        )
+        # The raise is the failure the queue retries; nothing was retired first.
         self.assertEqual(self.pages(), {"https://example.com/old": "active"})
         self.assertEqual(self.documents(), ["https://example.com/old"])
         enqueue.assert_not_called()
-        claim.assert_not_called()
 
     def test_an_empty_sitemap_changes_zero_rows(self):
         self.add_page("https://example.com/a")
