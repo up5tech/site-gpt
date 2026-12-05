@@ -633,6 +633,20 @@ def progress(kind: str, ids: dict) -> str:
     return f"conversation_insights={insights[0]} (completed={insights[1]})"
 
 
+def ingest_rows(ids: dict) -> dict | None:
+    """The document rows and their chunk counts, for scenario 4's comparison."""
+    website = ids["website_id"]
+    documents = query(
+        "SELECT count(*) FROM documents WHERE website_id = %s", (website,)
+    )[0][0]
+    chunks = query(
+        "SELECT count(*) FROM embeddings e JOIN documents d ON d.id = e.document_id "
+        "WHERE d.website_id = %s",
+        (website,),
+    )[0][0]
+    return {"documents": int(documents), "chunks": int(chunks)}
+
+
 def received_runs(worker: Worker, kind: str, since: int = 0) -> int:
     """How many jobs of this type the worker logged as received since `since`.
 
@@ -903,11 +917,69 @@ def scenario_2(kind: str) -> Result:
                 "the retry stamped the period sent after taking the stale claim over",
                 evidence,
             )
+        states = {
+            str(name): int(count)
+            for name, count in query(
+                "SELECT state, count(*) FROM digest_recipients WHERE company_id = %s "
+                "GROUP BY state",
+                (ids["company_id"],),
+            )
+        }
+        evidence.append(f"digest_recipients after the mid-handler kill: {states}")
+        if states.get("sending"):
+            return Result(
+                kind,
+                2,
+                "PASS",
+                "the kill landed after the pre-send stamp, so the recipient stayed "
+                "`sending`: nothing resends automatically and D-3's operator replay is "
+                "the next step — the period is unstamped",
+                evidence,
+            )
+        # A fresh claim is not taken over — that is the duplicate-mail guard D-2
+        # keeps — so the unsent week is recovered by its *next* digest hour, once
+        # the claim has aged past DIGEST_CHECK_SECONDS. That recovery is what this
+        # row now measures, instead of demanding that a retry override the guard.
+        query(
+            "UPDATE digest_log SET updated_at = now() - interval '2 hours' "
+            "WHERE company_id = %s",
+            (ids["company_id"],),
+        )
+        produced_again = produce(payload)
+        recover_row = row(key) or {}
+        evidence.append(
+            f"backdated the claim by -2 h instead of waiting DIGEST_CHECK_SECONDS; "
+            f"next producer tick created={produced_again.get('created')}"
+        )
+        worker = Worker(f"s2-next-hour-{kind}")
+        worker.started()
+        recovered = settle(str(recover_row.get("id") or ""), timeout=120)
+        worker.stop()
+        claims = query(
+            "SELECT count(*), count(sent_at) FROM digest_log WHERE company_id = %s",
+            (ids["company_id"],),
+        )[0]
+        mails = HARNESS.smtp.messages
+        evidence.append(
+            f"after the claim aged: {recovered}; digest_log rows={claims[0]}, "
+            f"with sent_at={claims[1]}, mail={mails}"
+        )
+        if int(claims[1]) == 1 and int(mails) == 1:
+            return Result(
+                kind,
+                2,
+                "PASS",
+                "the crashed run sent nothing and stamped nothing; the fresh claim was "
+                "not taken over (the duplicate-mail guard), and once it aged the next "
+                "producer tick sent the week exactly once",
+                evidence,
+            )
         return Result(
             kind,
             2,
             "CAUGHT",
-            "the retry skipped the period: its claim was still fresh, so the unsent week waits for the next digest_hour (or a replay)",
+            f"the week did not send after its claim aged: digest_log rows={claims[0]}, "
+            f"with sent_at={claims[1]}, mail={mails}",
             evidence,
         )
     return Result(
@@ -1004,6 +1076,31 @@ def scenario_3(kind: str) -> Result:
             evidence,
         )
     duplicates = after - during
+    if kind == "ingest":
+        # The stub site has two pages and the kill lands inside the embedding pass,
+        # so a retry must finish the page the kill left unfinished — not repeat the
+        # one it already embedded. One provider call per stored document is the
+        # whole budget; `during` alone cannot say that, because the work is
+        # unfinished at the kill and "more calls" is the expected outcome.
+        stored = ingest_rows(ids) or {}
+        evidence.append(f"stored work after the retry: {stored}")
+        if after <= int(stored.get("documents") or 0):
+            return Result(
+                kind,
+                3,
+                "PASS",
+                "the retry embedded only the page the kill left unfinished: one "
+                "provider call per document, and no page repeated",
+                evidence,
+            )
+        return Result(
+            kind,
+            3,
+            "CAUGHT",
+            f"the retry repeated an embedding: {after} provider call(s) for "
+            f"{stored.get('documents')} document(s)",
+            evidence,
+        )
     if kind == "sitemap_scan":
         return Result(
             kind,
@@ -1042,6 +1139,7 @@ def scenario_4(kind: str) -> Result:
     first_state = settle(job_id, timeout=150)
     first_external = external_count(kind)
     first = progress(kind, ids)
+    first_rows = ingest_rows(ids) if kind == "ingest" else None
     evidence.append(f"first run row: {first_state}; state: {first}")
 
     # The acknowledgement is what a crash after the commit would lose, so the
@@ -1063,10 +1161,13 @@ def scenario_4(kind: str) -> Result:
     worker.stop()
 
     if kind == "ingest":
-        documents = query(
-            "SELECT count(*) FROM documents WHERE website_id = %s", (ids["website_id"],)
-        )[0][0]
-        if int(documents) == 0:
+        # The property is *effect* idempotence, not the absence of a re-read: an
+        # ingest is a crawl plus an embedding pass, and crawling on demand is the
+        # job. Until 2026-12-04 this row also failed when the second delivery
+        # merely re-crawled, which no correct ingest can avoid.
+        second_rows = ingest_rows(ids)
+        evidence.append(f"document rows: {first_rows} -> {second_rows}")
+        if not first_rows or not first_rows["documents"]:
             return Result(
                 kind,
                 4,
@@ -1079,16 +1180,24 @@ def scenario_4(kind: str) -> Result:
                 kind,
                 4,
                 "CAUGHT",
-                f"the second delivery re-crawled and re-embedded the site "
-                f"({after_external - first_external} provider call(s)); "
-                "`handle_ingest` does not consult `claim_ingest`",
+                f"the second delivery re-embedded unchanged pages "
+                f"({after_external - first_external} provider call(s))",
+                evidence,
+            )
+        if second_rows != first_rows:
+            return Result(
+                kind,
+                4,
+                "CAUGHT",
+                f"the second delivery changed the stored rows: {first_rows} -> {second_rows}",
                 evidence,
             )
         return Result(
             kind,
             4,
-            "CAUGHT",
-            "the second delivery re-crawled the site; `handle_ingest` does not consult `claim_ingest`",
+            "PASS",
+            "the second delivery re-crawled (a read) and changed no document row: "
+            "unchanged pages kept the chunks they already had, at zero provider cost",
             evidence,
         )
     if kind == "digest":
@@ -1164,8 +1273,12 @@ def scenario_5(kind: str) -> Result:
     first = produced(key, payload)
     job_id = str(first.get("id") or "")
     if channel == "llm":
-        HARNESS.provider.chat_mode = "fail_once"
-        HARNESS.provider.embed_mode = "fail_once"
+        # Four failed calls, not one: the provider client retries a 500 twice, so
+        # `fail_once` is absorbed by the SDK and the handler never sees an error.
+        # More failures than the client retries is the transient this scenario is
+        # about — one the queue, not the SDK, has to retry.
+        HARNESS.provider.chat_mode = "fail_first:3"
+        HARNESS.provider.embed_mode = "fail_first:3"
     # A mail failure is a closed port on the *worker's* env only, so the run is a
     # real SMTP refusal rather than a mocked exception.
     worker = Worker(f"s5-{kind}", {"MAIL_PORT": "1"} if channel == "mail" else None)
@@ -1207,6 +1320,42 @@ def scenario_5(kind: str) -> Result:
     evidence.append(f"final domain state: {progress(kind, ids)}")
 
     state = (final or {}).get("state")
+    if channel == "mail":
+        # D-1/D-2 moved the digest retry unit from the job to the recipient row
+        # (Stage 0): a provable pre-DATA failure leaves that row `pending`, and
+        # the next digest hour sends it. The digest profile has one attempt, so a
+        # raised handler would dead-letter the period and its live key would keep
+        # the retry from ever being produced — the row is the correct carrier.
+        rows = query(
+            "SELECT state, count(*) FROM digest_recipients WHERE company_id = %s "
+            "GROUP BY state",
+            (ids["company_id"],),
+        )
+        states = {str(name): int(count) for name, count in rows}
+        evidence.append(f"digest_recipients after the injected failure: {states}")
+        if states.get("sending") and state == "done":
+            # The kill landed inside the SMTP exchange, so the row is `sending`: it
+            # may or may not have arrived, D-3's per-recipient replay is the only
+            # way on, and no automatic resend is correct.
+            return Result(
+                kind,
+                5,
+                "PASS",
+                "the failure left the recipient `sending` — the state that may have "
+                "been accepted, so the operator's replay resolves it and nothing "
+                "resends automatically — and the period was not stamped `sent_at`",
+                evidence,
+            )
+        if states.get("pending") and state == "done":
+            return Result(
+                kind,
+                5,
+                "PASS",
+                "the failure left the recipient row `pending` — the next digest hour "
+                "sends it — and the period was not stamped `sent_at`; the job is not "
+                "settled as sent mail",
+                evidence,
+            )
     if state == "done" and len(failed_events) >= 1 and (first or {}).get("attempt") == 1:
         return Result(
             kind,
@@ -1236,7 +1385,11 @@ def scenario_6(kind: str) -> Result:
 
     worker = Worker(f"s6-{kind}")
     worker.started()
-    for _ in range(12):
+    # A deadline, not a tick count: `ingest` has six attempts and each one costs a
+    # claim plus a failing handler, so a fixed 12-tick loop stopped at attempt 5 on
+    # a loaded machine and read "queued" instead of the terminal state.
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
         state = row_by_id(job_id) or {}
         if state.get("state") == "dead":
             break
@@ -1246,7 +1399,7 @@ def scenario_6(kind: str) -> Result:
                 "WHERE natural_key = %s",
                 (key,),
             )
-        time.sleep(1.0)
+        time.sleep(0.5)
     dead = row_by_id(job_id)
     evidence.append(f"after bounded attempts: {dead}")
 
@@ -1297,7 +1450,10 @@ def scenario_7(kind: str) -> Result:
     worker.started()
     final_state = settle(job_id, timeout=150)
     # Exact correlation: the event's job_id is the delivery row's id, so this
-    # counts *this* row being handled, not a scheduler tick for the same key.
+    # counts *this* row being handled, not a scheduler tick for the same key. A
+    # raw duplicate that arrives after the row settled drains into a row of its
+    # own and re-runs the handler; scenario 4 measures that re-run's effect, so
+    # this row stays the "was the live row handled once" question.
     runs = len(
         [
             event

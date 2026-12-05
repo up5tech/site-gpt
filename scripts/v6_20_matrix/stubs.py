@@ -146,10 +146,13 @@ class ProviderStub:
     """An OpenAI-compatible endpoint whose calls are counted and switchable."""
 
     port: int = 0
-    chat_mode: str = "ok"  # ok | fail | fail_once
+    chat_mode: str = "ok"  # ok | fail | fail_once | fail_n:<calls> | fail_first:<calls>
     embed_mode: str = "ok"
     chat_calls: int = 0
     embed_calls: int = 0
+    #: Calls across both routes, for the modes that fail a number of *provider*
+    #: calls rather than a number of calls on one route.
+    total_calls: int = 0
     _server: ThreadingHTTPServer | None = None
 
     def start(self) -> ProviderStub:
@@ -166,7 +169,10 @@ class ProviderStub:
                 path = self.path.split("?")[0]
                 if path.endswith("/embeddings"):
                     outer.embed_calls += 1
-                    if outer._should_fail(outer.embed_mode, outer.embed_calls):
+                    outer.total_calls += 1
+                    if outer._should_fail(
+                        outer.embed_mode, outer.embed_calls, outer.total_calls
+                    ):
                         self._send(500, {"error": {"message": "stub failure"}})
                         return
                     inputs = payload.get("input")
@@ -190,7 +196,10 @@ class ProviderStub:
                     return
                 if path.endswith("/chat/completions"):
                     outer.chat_calls += 1
-                    if outer._should_fail(outer.chat_mode, outer.chat_calls):
+                    outer.total_calls += 1
+                    if outer._should_fail(
+                        outer.chat_mode, outer.chat_calls, outer.total_calls
+                    ):
                         self._send(500, {"error": {"message": "stub failure"}})
                         return
                     # Insights requires exactly one result per conversation and
@@ -248,11 +257,25 @@ class ProviderStub:
         return self
 
     @staticmethod
-    def _should_fail(mode: str, calls: int) -> bool:
+    def _should_fail(mode: str, calls: int, total: int | None = None) -> bool:
         if mode == "fail":
             return True
         if mode == "fail_once":
             return calls == 1
+        if mode.startswith("fail_n:"):
+            return calls <= int(mode.split(":", 1)[1])
+        if mode.startswith("fail_first:"):
+            # `fail_first:3` fails the first three calls across *both* routes.
+            # Two modes exist because only one of them is the transient scenario
+            # 5 is about: the provider client retries a 500 twice on its own, so
+            # a `fail_once` is answered by the SDK and never reaches the handler
+            # (the 2026-12-01 run recorded that as an absorbed failure). Failing
+            # more calls than the client retries makes the handler's own choice
+            # the thing measured — and counting across routes is what lets the
+            # *retry* succeed whichever provider a type calls first.
+            return (total if total is not None else calls) <= int(
+                mode.split(":", 1)[1]
+            )
         return False
 
     def base_url(self) -> str:
@@ -261,6 +284,7 @@ class ProviderStub:
     def reset(self) -> None:
         self.chat_mode = "ok"
         self.embed_mode = "ok"
+        self.total_calls = 0
         self.chat_calls = 0
         self.embed_calls = 0
 
