@@ -1,0 +1,91 @@
+# Docker build context exclusions (V6-40).
+#
+# The build context is the REPOSITORY ROOT (`context: ..` in
+# deploy/docker-compose.yml), and Docker reads this file from the context
+# root — not from the directory the Dockerfile lives in. A `deploy/.dockerignore`
+# is therefore ignored by BuildKit, and the context keeps carrying everything
+# it excludes nowhere. That was measured on Docker 29.x, not assumed.
+#
+# The rule that matters: a file that is not in git must never reach the build
+# context. `.env` holds this checkout's live provider, mail and database
+# credentials; it is untracked (see .gitignore) but a build context is not a
+# git checkout, so untracked means "still copied" unless it is listed here.
+# It would be captured in a layer of the image even though the Dockerfile
+# never COPYs it.
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Virtual environments and installed dependency trees
+.venv
+venv
+env
+node_modules
+**/node_modules
+
+# Python caches and build artefacts
+__pycache__
+**/__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+build
+dist
+*.so
+
+# The local database and its WAL
+*.db
+*.sqlite3
+*.sqlite3-journal
+*.db-journal
+site_gpt_db
+
+# Runtime state: uploaded customer documents, logs and backups must never be
+# baked into an image that is pushed to a registry.
+uploads/
+backups/
+*.log
+logs/
+
+# Test and gate output
+test-results/
+playwright-report/
+run-logs/
+/tmp/
+
+# VCS and editor state
+.git
+.gitignore
+.github/
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# Documentation and CI-only assets: not needed to run the application
+docs/
+plans/
+screenshots/
+tests/
+scripts/
+frontend/src/
+frontend/public/
+frontend/index.html
+frontend/vite.config.ts
+frontend/eslint.config.js
+frontend/tsconfig*.json
+
+# The frontend is built separately and served from a CDN (D2), so it is not
+# part of the backend image. Only `frontend/dist` is mounted into the
+# rehearsal's ingress container, never copied into the API image.
+frontend/
+
+# The trail context graph
+.trail/

@@ -1,0 +1,385 @@
+{
+  "alembic": {
+    "head": "8f4c2d7a91e6",
+    "matches": true,
+    "restored_version": "8f4c2d7a91e6",
+    "upgrade_head_is_noop": true,
+    "upgrade_head_output": "INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\nINFO  [alembic.runtime.migration] Will assume transactional DDL."
+  },
+  "app_boot": {
+    "health": {
+      "db": true,
+      "rate_limiter": {
+        "backend": "memory",
+        "degraded": false
+      },
+      "redis": true,
+      "status": "ok"
+    },
+    "health_status": 200,
+    "log_tail": "",
+    "port": 65323,
+    "ready": {
+      "db": true,
+      "redis": true,
+      "status": "ready"
+    },
+    "ready_status": 200
+  },
+  "backup": {
+    "artifacts": [
+      {
+        "bytes": 68320,
+        "file": "database-20261205T075941Z.enc",
+        "kind": "database logical dump",
+        "plaintext_bytes": 68303,
+        "plaintext_sha256": "510e63b970db501c99dd952c00c94a1f7277211287de9704a6d449aa822b8dad",
+        "sha256": "93fc4e5d86da5720357a3689e2c57b6aefea276bbd3bb6a491731553ad3864cd"
+      },
+      {
+        "bytes": 10272,
+        "file": "uploads-20261205T075941Z.enc",
+        "kind": "upload volume archive",
+        "plaintext_bytes": 10240,
+        "plaintext_sha256": "b086ad96b29548ea0862a337033c088d4de6076536c19d46550984e56ef72b23",
+        "sha256": "de5c3f0fc7b9f50d7aefb6beb5efe3ced4a742f8a4ccb7fddedaf77c5373f190"
+      }
+    ],
+    "duration_seconds": 0.47438100003637373,
+    "recovery_point": "2026-12-05T07:59:41.626723+00:00"
+  },
+  "checks": [
+    {
+      "detail": "sha256 510e63b970db501c\u2026",
+      "name": "the encrypted dump decrypts to the same bytes",
+      "ok": true
+    },
+    {
+      "detail": "sha256 b086ad96b29548ea\u2026",
+      "name": "the encrypted upload archive decrypts to the same bytes",
+      "ok": true
+    },
+    {
+      "detail": "head 8f4c2d7a91e6, restored 8f4c2d7a91e6",
+      "name": "the restored database is at the single Alembic head",
+      "ok": true
+    },
+    {
+      "detail": "no migration ran",
+      "name": "alembic upgrade head against the restored database is a no-op",
+      "ok": true
+    },
+    {
+      "detail": "pgvector 0.8.2",
+      "name": "the restored database runs the same PostgreSQL and pgvector versions",
+      "ok": true
+    },
+    {
+      "detail": "33 tables, 35 rows",
+      "name": "every application table has the same row count after the restore",
+      "ok": true
+    },
+    {
+      "detail": "3 rows, 3 files, 0 missing, 0 orphaned",
+      "name": "every attachments row has its file in the restored upload volume, and every file has a row",
+      "ok": true
+    },
+    {
+      "detail": "3 of 3 rows missing against an empty volume",
+      "name": "the upload-to-row check detects a half-restore (negative control)",
+      "ok": true
+    },
+    {
+      "detail": "HTTP 200 {\"db\": true, \"rate_limiter\": {\"backend\": \"memory\", \"degraded\": false}, \"redis\": true, \"status\": \"ok\"}",
+      "name": "the restored application boots and answers /health with a live database",
+      "ok": true
+    },
+    {
+      "detail": "HTTP 200 {\"db\": true, \"redis\": true, \"status\": \"ready\"}",
+      "name": "the restored application answers /health/ready",
+      "ok": true
+    },
+    {
+      "detail": "expired 2, kept 4 (two synthetic artifacts were older than the cutoff)",
+      "name": "the 30-day expiry expires exactly the artifacts older than the cutoff",
+      "ok": true
+    }
+  ],
+  "client_mode": "docker",
+  "encryption": {
+    "command": "openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt",
+    "note": "The passphrase is read from the environment by name and passed to `openssl enc -pass env:\u2026`, so it is in no process list, no artifact, no log and no report. The managed provider's own encryption at rest is an operator action, not this script's.",
+    "passphrase_on_argv": false,
+    "passphrase_variable": "V6_42_BACKUP_PASSPHRASE"
+  },
+  "generated_at": "2026-12-05T07:59:40.781484+00:00",
+  "objectives": {
+    "backup_interval_hours": 24,
+    "caveat": "The measured restore is of a rehearsal-sized database; a production restore is bounded by the provider's restore throughput and the data volume, and must be re-measured on the managed deployment before launch.",
+    "fits_rto": true,
+    "restore_seconds": 0.8895431668497622,
+    "rpo_hours": 24,
+    "rto_headroom_seconds": 28799.11045683315,
+    "rto_hours": 8,
+    "worst_case_data_loss_hours": 24
+  },
+  "ok": true,
+  "owner": "Jacky",
+  "redis": {
+    "assumption": "Redis is rebuildable and is not in the backup (D3). The durable `job_queue` rows are in the database dump and `queue:jobs` holds only a wake-up nudge, so a restored deployment resumes from the table. Redis durability settings (`maxmemory-policy noeviction`, `appendonly yes`) remain an operator check on the managed instance.",
+    "backed_up": false
+  },
+  "restore": {
+    "database": "v6_backup_restore",
+    "duration_seconds": 0.8895431668497622,
+    "upload_directory": "restored_uploads (inside the rehearsal's work directory)"
+  },
+  "restore_database": "v6_backup_restore",
+  "retention": {
+    "cutoff": "2026-11-05T07:59:45.518392+00:00",
+    "enforced_by": "In the real deployment the expiry is the managed provider's backup lifecycle rule (D7: \"Backup expiry is enforced by the backup schedule, not by the application\"). The application runs no backup scheduler, so the sweep exercised here is the rehearsal's own copy of that rule, not the deployed one.",
+    "expired": [
+      "synthetic-20261021T075945Z.enc",
+      "synthetic-20261104T075945Z.enc"
+    ],
+    "kept": [
+      "database-20261205T075941Z.enc",
+      "synthetic-20261106T075945Z.enc",
+      "synthetic-20261205T075945Z.enc",
+      "uploads-20261205T075941Z.enc"
+    ],
+    "retention_days": 30
+  },
+  "row_counts": {
+    "all_match": true,
+    "tables": [
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "api_keys"
+      },
+      {
+        "match": true,
+        "restored": 3,
+        "source": 3,
+        "table": "attachments"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "billing_events"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "catalog_plans"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "chat_feedback"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "chat_messages"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "companies"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "contacts"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "conversation_insights"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "conversations"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "digest_log"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "digest_recipients"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "documents"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "embed_tokens"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "embeddings"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "extra_documents"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "handoff_requests"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "integration_deliveries"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "integrations"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "job_queue"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "plan_prices"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "platform_audit_logs"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "platform_owners"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "platform_settings"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "session_tokens"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "settings"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "subscriptions"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "tenant_audit_logs"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "topic_cluster_runs"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "topic_clusters"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "users"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "website_pages"
+      },
+      {
+        "match": true,
+        "restored": 1,
+        "source": 1,
+        "table": "websites"
+      }
+    ],
+    "total_restored": 35,
+    "total_source": 35
+  },
+  "schema": "v6-42-restore-evidence/1",
+  "server": "postgresql+psycopg2://postgres:***@127.0.0.1:5432/site_gpt_db",
+  "source_database": "v6_backup_source",
+  "upload_consistency": {
+    "attachment_rows": 3,
+    "consistent": true,
+    "files_in_volume": 3,
+    "missing_files": [],
+    "negative_control": {
+      "attachment_rows": 3,
+      "description": "the same check against an empty upload volume",
+      "detects_half_restore": true,
+      "missing_files": 3
+    },
+    "orphan_files": []
+  },
+  "versions": {
+    "match": true,
+    "restored": {
+      "pgvector": "0.8.2",
+      "postgres": "PostgreSQL 16.13 (Debian 16.13-1.pgdg12+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit"
+    },
+    "source": {
+      "pgvector": "0.8.2",
+      "postgres": "PostgreSQL 16.13 (Debian 16.13-1.pgdg12+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit"
+    }
+  }
+}

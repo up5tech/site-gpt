@@ -902,6 +902,28 @@ and both flags stay false. Uploads still land in the local `uploads/` directory,
 so the launch cohort also needs the durable storage adapter. The decisions still open are listed in
 [`docs/preflight-v6.md`](docs/preflight-v6.md).
 
+### V6 operations (Waves 3–4)
+
+The production-facing material V6 added, and where each piece lives:
+
+| Area | Document | What it is |
+|---|---|---|
+| CI | `.github/workflows/ci.yml` | The fast set that blocks every change: the Python suite, the node checks, the imports, the frontend build/lint, a single Alembic head, the document-link check and the built-bundle credential scan — plus a PostgreSQL job for the migration chain and a browser job. |
+| Weekly gates | `.github/workflows/gates.yml` | The provider-free `gate_v5_5g` and `gate_v6_2g` gates on a weekly schedule and before a release, on their own throwaway databases — plus the weekly dependency review, which uploads its report and the two SBOMs for 90 days. |
+| Browser acceptance | `tests/browser/`, `scripts/v6_32/` | The Playwright journey across `/`, `/pricing`, `/register`, `/login`, `/app` and `/platform` at a desktop and a mobile viewport. It needs no LLM, SMTP, Stripe or Redis. |
+| Dependency hygiene | [`docs/dependency-hygiene-v6.md`](docs/dependency-hygiene-v6.md) | The weekly advisory and licence review, the severity ladder, the exception process and the SBOM/retention decisions (V6-33). |
+| Deployment | [`docs/deployment-v6.md`](docs/deployment-v6.md), `deploy/` | The image, the staging and production topologies, the secrets, the deploy order, the expand/contract migration rule and the rollback path (V6-40). |
+| Backup and restore | [`docs/backup-restore-v6.md`](docs/backup-restore-v6.md), `scripts/v6_42/` | The backup procedure, the 30-day retention and the recorded restore rehearsal with its measured RPO/RTO evidence (V6-42). |
+| Incidents | [`docs/incident-runbook-v6.md`](docs/incident-runbook-v6.md) | What an operator does for an API, database, Redis, worker, provider, migration, upload or data incident, and how a rollback works (V6-43). |
+| Rollout and rollback | [`docs/rollout-v6.md`](docs/rollout-v6.md), `scripts/v6_44/` | The cohort ladder, the flags, the success and abort thresholds, the schema-compatibility rule and the rollback limits — plus the local rehearsal that showed the previous release still serves the expanded schema (V6-44). |
+| Privacy and support | [`docs/privacy-and-support-v6.md`](docs/privacy-and-support-v6.md) | The privacy notice, the retention table, the subprocessors and the support details for Track A — **drafted, awaiting the owner's sign-off on the wording** (V6-41). |
+
+**Nothing here is a release.** The launch rule in
+[`plans/PLAN_V6.md`](plans/PLAN_V6.md) still applies: passing engineering checks
+is necessary but not sufficient, and a live launch additionally needs the owner's
+recorded GO. `BILLING_ENABLED` and `PLATFORM_CONSOLE_ENABLED` stay false, and
+`docs/release-v5.md` still records NO-GO for every commercial and Stripe row.
+
 ## Dev commands
 
 ```bash

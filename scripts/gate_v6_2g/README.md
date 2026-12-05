@@ -40,8 +40,11 @@ it; the gate only ever flushes the index you name.
 
 Every process is a real `uvicorn` / `site_gpt.app.worker`, written to its own log
 file under the run's log directory (printed at the end). Migrations run through
-`alembic upgrade head`, and the script asserts `alembic_version` is
-`0b22b30bf930` before the run.
+`alembic upgrade head`, and the script compares `alembic_version` with the
+single head it reads from `alembic/versions` — not with a pinned revision
+constant, which went stale as soon as V6 added M13 and M14 and then warned on
+a database whose schema was correct. A branched chain is refused instead of
+silently picking one head.
 
 ## Blocked, not skipped
 

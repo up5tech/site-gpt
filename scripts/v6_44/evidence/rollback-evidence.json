@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-05T08:28:40+00:00",
+  "commit": "7b42a50d703eeec9a1741b10e9a18176bf5e23a9",
+  "branch": "feat/v6",
+  "scope": {
+    "proved": "the previous release serves the schema the current release expanded, and the data the current release wrote survives the rollback",
+    "not_proved": "a staging rollout: no staging environment exists, so no canary cohort, traffic split, success threshold or abort was exercised. The rollout definition is docs/rollout-v6.md; the staging proof stays blocked."
+  },
+  "head_revision": "8f4c2d7a91e6",
+  "previous_release": {
+    "sha": "6abe83e18f3215bf1873950962bd608123ae6152",
+    "label": "6abe83e18f32 (docs(v6): repair the stale copy artifacts in the signing commit)"
+  },
+  "expansion_tables": [
+    "digest_recipients",
+    "job_queue"
+  ],
+  "rows_before_rollback": {
+    "companies": 1,
+    "users": 1
+  },
+  "rows_after_rollback": {
+    "companies": 1,
+    "users": 1
+  },
+  "checks": [
+    {
+      "id": "R1",
+      "title": "the previous release predates the current head's migration",
+      "status": "PASS",
+      "detail": "the head's migration was added after 6abe83e18f32, so the rollback is against a real schema expansion"
+    },
+    {
+      "id": "R2",
+      "title": "the previous release's own code is what runs",
+      "status": "PASS",
+      "detail": "the process imported /private/var/folders/1y/w8_v9k9d2yd6v3yy_dlqhd7c0000gn/T/v6_44_previous_oei100q6/src/site_gpt/__init__.py"
+    },
+    {
+      "id": "R3",
+      "title": "the expanded schema is in place",
+      "status": "PASS",
+      "detail": "34 tables, including `digest_recipients`, `job_queue`"
+    },
+    {
+      "id": "R4",
+      "title": "the current release serves the expanded schema",
+      "status": "PASS",
+      "detail": "GET http://127.0.0.1:57273/health answered 200 with db=True, status=ok"
+    },
+    {
+      "id": "R5",
+      "title": "the current release writes a tenant",
+      "status": "PASS",
+      "detail": "POST /api/register answered 200 {\"status\":\"ok\"}"
+    },
+    {
+      "id": "R6",
+      "title": "the previous release serves the same expanded schema",
+      "status": "PASS",
+      "detail": "GET http://127.0.0.1:57285/health answered 200 with db=True, status=ok"
+    },
+    {
+      "id": "R7",
+      "title": "the previous release reads the tenant the current release wrote",
+      "status": "PASS",
+      "detail": "POST /api/token answered 200 with a token"
+    },
+    {
+      "id": "R8",
+      "title": "no data was lost across the rollback",
+      "status": "PASS",
+      "detail": "companies/users before {'companies': 1, 'users': 1}, after {'companies': 1, 'users': 1}"
+    },
+    {
+      "id": "R9",
+      "title": "the tables the expansion added are ignored, not destroyed",
+      "status": "PASS",
+      "detail": "{'digest_recipients': 0, 'job_queue': 0} \u2014 the previous release never wrote to them and they are intact"
+    },
+    {
+      "id": "R10",
+      "title": "the current release is healthy again after the rollback",
+      "status": "PASS",
+      "detail": "GET /health answered 200 and POST /api/token answered 200"
+    },
+    {
+      "id": "R11",
+      "title": "the database-name guard refuses a foreign name",
+      "status": "PASS",
+      "detail": "a foreign name was refused with exit 2"
+    }
+  ],
+  "passed": 11,
+  "failed": 0
+}

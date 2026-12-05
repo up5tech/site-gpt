@@ -70,6 +70,8 @@ from uuid import uuid4
 import httpx
 import psycopg2
 import redis
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from psycopg2.extras import execute_values
 
 # A bracketed IPv6 entry in NO_PROXY makes older httpx builds raise at import.
@@ -78,7 +80,6 @@ os.environ.pop("no_proxy", None)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-HEAD = "0b22b30bf930"
 GATE_DB = os.getenv("GATE_DB", "v6_gate_2g")
 PG = os.getenv("GATE_PG", "postgresql://postgres:postgres@127.0.0.1:5432").rstrip("/")
 REDIS_SPEC = os.getenv("GATE_REDIS", "redis://127.0.0.1:6379/15")
@@ -92,6 +93,22 @@ POOL_INSTANCES = 3
 PASS = "PASS"
 FAIL = "FAIL"
 BLOCKED = "BLOCKED"
+
+
+def _single_head() -> str:
+    """The one migration head this checkout carries.
+
+    Read from `alembic/versions` rather than pinned to a revision constant: the
+    literal went stale as soon as V6 added M13 and M14, and the gate then
+    warned on a database whose schema was correct. The comparison is against
+    the chain this run itself upgraded, and a branched chain is refused instead
+    of silently picking one head.
+    """
+    script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
+    heads = script.get_heads()
+    if len(heads) != 1:
+        raise SystemExit(f"refusing to run: the migrations have {len(heads)} heads: {heads}")
+    return heads[0]
 
 
 def say(text: str = "") -> None:
@@ -884,10 +901,17 @@ def item_5(gate: Gate) -> None:
 
     offsets = {name: len(gate.procs[name].text()) for name in ("worker-1", "worker-2")}
     gate.client.delete("ops:worker:job_failures")
-    for _ in range(expected):
+    # Three DISTINCT payloads, not three copies of one. After the V6-20 cutover
+    # a popped payload is drained into a `job_queue` row keyed by
+    # `website:<website_id>` (D9 §8.4), and the partial unique index over the
+    # live states refuses a second row for a key that already has one. Three
+    # identical payloads therefore collapse into ONE job and produce one
+    # failure — which is the suppression working, not a delivery failure. The
+    # item measures three separate failing jobs, so it pushes three keys.
+    for index in range(expected):
         gate.client.lpush(
             "queue:jobs",
-            json.dumps({"type": "ingest", "website_id": "not-a-uuid"}),
+            json.dumps({"type": "ingest", "website_id": f"not-a-uuid-{index}"}),
         )
     count = wait_until(
         lambda: int(gate.client.get("ops:worker:job_failures") or 0) >= expected,
@@ -954,7 +978,7 @@ def item_5(gate: Gate) -> None:
     )
     current.observe(
         "$ for i in 1 2 3; do redis-cli LPUSH queue:jobs "
-        "'{\"type\":\"ingest\",\"website_id\":\"not-a-uuid\"}'; done"
+        "'{\"type\":\"ingest\",\"website_id\":\"not-a-uuid-$i\"}'; done"
     )
     current.observe(
         f"$ redis-cli GET ops:worker:job_failures -> {gate.client.get('ops:worker:job_failures')}"
@@ -1964,8 +1988,11 @@ def main() -> int:
         revision = gate.migrate()
         gate.client.flushdb()
         say(f"migrated; alembic_version = {revision}")
-        if revision != HEAD:
-            say(f"WARNING: expected head {HEAD}")
+        expected = _single_head()
+        if revision != expected:
+            say(f"WARNING: expected head {expected}")
+        else:
+            say(f"head matches the migration chain ({expected})")
         company_id, _website_id = gate.seed()
         say("seeded one tenant with a retention policy and 3000 old messages")
 

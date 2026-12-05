@@ -1,0 +1,170 @@
+name: Weekly gates
+
+# V6-30 / recorded decision D10: the fast set in `ci.yml` blocks every change,
+# while the project gate scripts and the browser journey run **weekly and
+# before a release** (§2 B). This workflow is that schedule.
+#
+# Which gates run here, and which cannot:
+#
+# * `gate_v5_5g` — provider-free (no LLM, embedding, SMTP or Stripe credential
+#   and no browser). It creates, migrates and drops its own `v5_gate_5g`
+#   database and refuses any other name, so it is safe on a throwaway server.
+# * `gate_v6_2g` — the V6-2G items 1–14. It needs a PostgreSQL server and a
+#   Redis instance; `scripts/gate_v6_2g/run_disposable_redis.sh` starts its own
+#   Redis container for the item that flips `maxmemory-policy`, because
+#   `CONFIG SET` changes a whole instance.
+# * `gate_v3_4g`, `gate_v4_4g`, `gate_v4_5g` — **not** wired here, and they
+#   stay recorded as **blocked, never as passing**. They regress earlier
+#   versions and need inputs this checkout does not have: a `v3` source tree
+#   (and, for V4-4G, a V4-1G one) for their byte comparisons, the real Redis on
+#   ports 8011–8013, and live LLM/embedding/YouTube/Notion endpoints.
+#
+# This job holds `permissions: contents: read` and no secret. It creates and
+# drops only the databases its own scripts create, under their own `v6_`/`v5_`
+# name guards.
+on:
+  schedule:
+    # Monday 03:17 UTC. Not on the hour: a scheduled workflow that everyone
+    # runs at once is delayed by the provider's queue.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.13.13"
+  NODE_VERSION: "24.19.0"
+  UV_VERSION: "0.11.13"
+
+jobs:
+  gates:
+    name: Project gate scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      # The throwaway container's login. The gate scripts create and drop their
+      # own databases under their own name guards, so this credential only ever
+      # reaches a database that did not exist before the run.
+      GATE_PG: postgresql://ci:ci@127.0.0.1:5432
+      GATE_REDIS: redis://127.0.0.1:6379/15
+      DATABASE_URL: postgresql+psycopg2://ci:ci@127.0.0.1:5432/postgres
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.13.13"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install Python dependencies from uv.lock
+        run: uv sync --locked
+
+      - name: V5-5G release gate
+        # Provider-free. Its own `v5_gate_5g` database, dropped at the end.
+        run: bash scripts/gate_v5_5g/run_all.sh
+
+      - name: V6-2G reliability and observability gate
+        # Items 1–14 on a throwaway database. The disposable-Redis wrapper is
+        # used for the item that mutates `maxmemory-policy`, so the shared
+        # instance is never touched.
+        run: bash scripts/gate_v6_2g/run_disposable_redis.sh
+
+      - name: Upload the gate rows
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-rows
+          path: /tmp/v6-2g-*/rows.md
+          retention-days: 30
+          if-no-files-found: ignore
+
+  dependency-hygiene:
+    name: Dependency and artifact hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # V6-33 / D10 §4 B: the dependency review runs **weekly**, not on every
+    # change, and a finding never stops a build — the review produces a report
+    # the owner acts on, not a merge gate.
+    #
+    # The tool needs no server, no database and no credential: it reads the two
+    # lockfiles, asks the public advisory services (OSV and the npm registry),
+    # and writes a report and two SBOMs.
+    #
+    # `uv audit` and `npm audit` exit non-zero when they find something. The
+    # tool runs them itself and parses their output, so a finding is a report
+    # row and not a failed step; the step fails only when the tool itself
+    # cannot do its job (exit 2).
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.13.13"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Python dependencies from uv.lock
+        run: uv sync --locked
+
+      # `npm sbom` describes the installed tree, so the frontend's dependencies
+      # have to be present. The lockfile is the only source; nothing is fetched
+      # beyond it.
+      - name: Install frontend dependencies from package-lock.json
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Run the dependency review
+        run: uv run --frozen python scripts/v6_33/dependency_hygiene.py --output artifacts/dependency-hygiene
+
+      # The report and the two SBOMs are the review's artefact. D10 §4 B keeps
+      # them for 90 days, tied to the commit that produced them.
+      - name: Upload the report and the SBOMs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-hygiene-${{ github.sha }}
+          path: artifacts/dependency-hygiene/
+          retention-days: 90
+          if-no-files-found: warn

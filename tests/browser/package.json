@@ -1,0 +1,14 @@
+{
+  "name": "site-gpt-browser-tests",
+  "private": true,
+  "version": "0.0.0",
+  "description": "V6-32 browser acceptance smoke suite (Playwright). Kept out of frontend/ so the SPA build contract stays untouched.",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "install-browser": "playwright install chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

@@ -1,0 +1,4 @@
+# The real environment files hold secret material and are never committed.
+# Only the *.env.example placeholders next to them are tracked.
+*.env
+!*.env.example

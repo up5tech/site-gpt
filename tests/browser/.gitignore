@@ -1,0 +1,9 @@
+# The browser package's own install and run artifacts (V6-32).
+# The root .gitignore only covers frontend/node_modules, and this package is
+# deliberately kept out of frontend/ so the SPA build contract stays untouched.
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+.playwright/
+run-logs/

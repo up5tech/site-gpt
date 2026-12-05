@@ -84,6 +84,12 @@ jobs:
       - name: Node widget checks
         run: node --test tests/*.mjs
 
+      # The V6 decision documents cross-link each other; nothing renders them in
+      # CI, so a reworded heading or a moved file breaks a link silently. The
+      # checker is standard-library only and needs no network.
+      - name: V6 document link check
+        run: uv run --frozen python scripts/check_v6_doc_links.py
+
       - name: Single Alembic head
         run: |
           uv run --frozen python - <<'PY'
@@ -104,6 +110,15 @@ jobs:
         run: |
           npm run build
           npm run lint
+
+      # The built bundle is the artifact a browser downloads, so the credential
+      # scan runs against it rather than the sources. `REQUIRE_FRONTEND_BUNDLE=1`
+      # turns the suite's "no build present" skip into a failure, so the
+      # evidence cannot silently disappear in CI (V6-1G box 4).
+      - name: Built SPA bundle carries no credential
+        env:
+          REQUIRE_FRONTEND_BUNDLE: "1"
+        run: uv run --frozen python -m unittest tests.test_frontend_bundle_secrets -v
 
   postgres:
     name: Migrations and PostgreSQL checks
@@ -152,3 +167,85 @@ jobs:
         # creates its own, and drops them again; it prints only redacted URLs, and
         # this job uploads no artifact.
         run: uv run --frozen python scripts/v6_31/ci_migrations.py
+
+  browser:
+    name: Browser acceptance smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # V6-32 / D10 §3 B: the browser runs on the SAME runner as the checks — no
+    # hosted browser service. It is deliberately NOT part of the blocking fast
+    # set: D10 §2 B puts the browser journey on a weekly schedule and before a
+    # release, while the fast set blocks every change.
+    #
+    # The journey needs a PostgreSQL server (the runner creates and drops its
+    # own throwaway database) and nothing else: no LLM, embedding, SMTP, Stripe
+    # or Redis credential is present here, and none is needed.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # A throwaway container's login, used only to create and drop the
+      # database this job owns. The runner refuses any name that does not
+      # start with `v6_browser_`.
+      V6_32_DATABASE_URL: postgresql+psycopg2://ci:ci@127.0.0.1:5432/postgres
+      # The app imports `db.session` at import time, so a URL must exist.
+      DATABASE_URL: postgresql+psycopg2://ci:ci@127.0.0.1:5432/postgres
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.13.13"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install Python dependencies from uv.lock
+        run: uv sync --locked
+
+      # The browser suite is its own npm package (tests/browser/), so the
+      # frontend's lockfile and build contract stay untouched.
+      - name: Install the browser package and Chromium
+        working-directory: tests/browser
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Install frontend dependencies from package-lock.json
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      # The runner starts the API, builds and serves the SPA, runs every spec
+      # at a desktop and a mobile viewport, then tears everything down and
+      # drops its database. It exits non-zero when a spec fails.
+      - name: Run the browser journey
+        run: uv run --frozen python scripts/v6_32/run_browser_smoke.py
+
+      - name: Upload the journey's failure artefacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-journey-failure
+          path: |
+            tests/browser/test-results/
+            tests/browser/run-logs/
+          retention-days: 14
+          if-no-files-found: ignore

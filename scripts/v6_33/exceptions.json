@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "comment": [
+    "The V6-33 exception register. Every accepted finding needs a reason, an owner",
+    "and an expiry date; an entry missing any of them is rejected by",
+    "scripts/v6_33/dependency_hygiene.py and accepts nothing.",
+    "",
+    "An entry may not live longer than 90 days, so no waiver is permanent. An",
+    "entry whose expiry has passed is reported as expired and accepts nothing",
+    "until it is renewed.",
+    "",
+    "`id` is the advisory identifier (GHSA-…, PYSEC-…, CVE-…) and `package` the",
+    "package name it applies to. `owner` is the operator who accepted the",
+    "finding.",
+    "",
+    "One exception is live today. See docs/dependency-hygiene-v6.md section 5 for",
+    "what it covers and who ratified it."
+  ],
+  "exceptions": [
+    {
+      "id": "GHSA-3qf3-8w2g-rqmx",
+      "ecosystem": "pypi",
+      "package": "python-jose",
+      "severity": "critical",
+      "reason": "No fixed release of python-jose exists for this advisory, so it cannot be upgraded away. The vulnerable path is unreachable in this application: src/site_gpt/app/core/auth.py is the only module that imports python-jose, and it signs and verifies every token with the symmetric HS256 algorithm and a shared secret (JWT_ALGORITHM = \"HS256\" in src/site_gpt/app/core/config.py). No asymmetric key and no public key is ever passed to the library, so the DER-encoded public key algorithm-confusion path the advisory describes cannot be taken here. Recorded by the engineering pass under the D10 dependency delegation; the owner ratifies it at the next weekly review, and it lapses on the expiry date below if it is not renewed.",
+      "owner": "Jacky — repository owner, the D10 dependency owner",
+      "expires": "2027-01-15"
+    }
+  ]
+}
