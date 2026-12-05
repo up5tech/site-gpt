@@ -44,6 +44,13 @@ from sqlalchemy.engine import make_url
 GATE_DB = os.getenv("GATE_DB", "v4_gate_3g")
 PASSWORD = "Gate3g!Str0ngPass"
 
+# V6-31: this gate drops and recreates its database, so it refuses a name it did
+# not create before any connection is opened.
+if not GATE_DB.startswith("v4_gate"):
+    raise SystemExit(
+        f"refusing GATE_DB={GATE_DB!r}: the name must start with 'v4_gate'"
+    )
+
 # Videos tried when looking for one whose captions are disabled. The gate only
 # needs one; the check is `blocked` if none of them is caption-less.
 NO_CAPTION_CANDIDATES = (

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import dotenv
@@ -23,6 +24,15 @@ ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = Path(__file__).resolve().parent / ".state"
 STATE_FILE = STATE_DIR / "smoke.json"
 GATE_DB = os.getenv("GATE_DB", "v3_gate_4g")
+
+# V6-31: this gate drops and recreates its database, so it refuses a name it did
+# not create before any URL is built or any connection opened.
+if not GATE_DB.startswith("v3_gate"):
+    print(
+        f"refusing GATE_DB={GATE_DB!r}: the name must start with 'v3_gate'",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 def gate_database_url() -> str:

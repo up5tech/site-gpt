@@ -5,6 +5,12 @@ name: CI
 # `uv.lock` and `frontend/package-lock.json`, and holds a read-only token with no
 # production, Stripe, SMTP or live-provider secret. The weekly gate run and the
 # browser journey (V6-32) are separate jobs and are not part of this workflow.
+#
+# V6-31 adds `postgres`: migration-chain / current-head checks and the
+# PostgreSQL-only tests, on databases the job's own throwaway container starts
+# and `scripts/v6_31/ci_migrations.py` creates and drops under a `v6_ci_` name
+# guard. It is separate from `fast` so the provider-free set still needs no
+# server and no database credential.
 on:
   push:
   pull_request:
@@ -31,7 +37,8 @@ jobs:
       # though no test connects to a server (each builds its own SQLite
       # engine). A file SQLite URL keeps the fast set provider-free and holds
       # no credential; the Postgres-only job-queue cases skip without
-      # JOB_QUEUE_TEST_DATABASE_URL, which is V6-31's disposable-database work.
+      # JOB_QUEUE_TEST_DATABASE_URL, and the `postgres` job below sets it
+      # against databases that job creates itself.
       DATABASE_URL: sqlite:///./ci.db
     steps:
       - name: Check out the commit under test
@@ -97,3 +104,51 @@ jobs:
         run: |
           npm run build
           npm run lint
+
+  postgres:
+    name: Migrations and PostgreSQL checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A container this job starts and discards: the server and the `ci` role
+    # exist only for this run, and the database below is created by the script.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Not a repository or production credential: a throwaway container's login,
+      # used only to create and drop the databases this job owns.
+      V6_31_DATABASE_URL: postgresql+psycopg2://ci:ci@127.0.0.1:5432/postgres
+      # The app imports `db.session` at import time; the tests this job runs use
+      # the two databases the script creates, not this URL.
+      DATABASE_URL: postgresql+psycopg2://ci:ci@127.0.0.1:5432/postgres
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.13.13"
+
+      - name: Install Python dependencies from uv.lock
+        run: uv sync --locked
+
+      - name: Migration chain, current head and PostgreSQL-only tests
+        # The script refuses any database name that does not start with `v6_ci_`,
+        # creates its own, and drops them again; it prints only redacted URLs, and
+        # this job uploads no artifact.
+        run: uv run --frozen python scripts/v6_31/ci_migrations.py
