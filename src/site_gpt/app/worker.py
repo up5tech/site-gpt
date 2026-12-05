@@ -484,6 +484,25 @@ async def worker(stop: asyncio.Event | None = None):
         log_event("worker.stopped", graceful=stop.is_set())
 
 
+def _has_embeddings(db, *, document_id=None, extra_document_id=None) -> bool:
+    """Does this row already have stored chunks?
+
+    Used by `handle_ingest` to decide whether unchanged text needs embedding
+    again. Vectors are a pure function of the text, so a document whose content
+    is byte-identical and whose chunks were already written needs no provider
+    call — which is what makes a redelivered ingest job (a crash before the
+    acknowledgement, a second delivery of the same payload) cost one crawl and
+    no embedding spend (V6-20 scenarios 3 and 4).
+    """
+    IDs = models.Embedding.id
+    query = db.query(IDs)
+    if document_id is not None:
+        query = query.filter(models.Embedding.document_id == document_id)
+    else:
+        query = query.filter(models.Embedding.extra_document_id == extra_document_id)
+    return bool(db.query(query.exists()).scalar())
+
+
 async def handle_ingest(data):
     if not data.get("website_id"):
         log_event("ingest.missing_website_id", level=logging.WARNING)
@@ -518,6 +537,7 @@ async def handle_ingest(data):
         # ---- 1. Crawl site pages and upsert documents (avoid duplicates) ----
         docs = crawl_website(db, website.id)
         crawled_urls: set[str] = set()
+        unchanged_pages = 0
         for doc in docs:
             url = doc.metadata["source"]
             title = doc.metadata.get("title", url)
@@ -532,7 +552,11 @@ async def handle_ingest(data):
                 )
                 .first()
             )
+            unchanged = False
             if existing:
+                # Compared before the assignment below overwrites it: a page the
+                # site still serves identically keeps the vectors it already has.
+                unchanged = (existing.content or "") == text
                 existing.title = title
                 existing.content = text
                 document = existing
@@ -546,6 +570,9 @@ async def handle_ingest(data):
                 db.add(document)
             db.commit()
             db.refresh(document)
+            if unchanged and _has_embeddings(db, document_id=document.id):
+                unchanged_pages += 1
+                continue
             ingest_document(db, document.id, document.content)
 
         # ---- 1b. Remove chunks for pages no longer present / not crawled ----
@@ -570,6 +597,7 @@ async def handle_ingest(data):
             db.commit()
 
         # ---- 2. Ingest extra documents (text + uploaded file contents) ----
+        unchanged_extra = 0
         # Include both website-linked docs and company-wide docs (website_id IS NULL),
         # matching the scope used by rag.search().
         extra_documents = (
@@ -611,6 +639,18 @@ async def handle_ingest(data):
 
             combined = "\n\n".join(p for p in text_parts if p and p.strip())
             if combined:
+                # Same rule as a crawled page, with one deliberate difference: an
+                # extra document with attachments never claims to be unchanged,
+                # because `combined` carries extracted file text that the row does
+                # not store — there is nothing to compare it against.
+                unchanged = (
+                    not attachments
+                    and (extra_document.content or "") == combined
+                    and _has_embeddings(db, extra_document_id=extra_document.id)
+                )
+                if unchanged:
+                    unchanged_extra += 1
+                    continue
                 ingest_extra_document(db, extra_document.id, combined)
             else:
                 # No usable content: drop any previously embedded chunks so
@@ -622,7 +662,13 @@ async def handle_ingest(data):
 
         website.ingest_status = "completed"
         db.commit()
-        log_event("ingest.completed", website_id=str(website.id))
+        log_event(
+            "ingest.completed",
+            website_id=str(website.id),
+            pages=len(crawled_urls),
+            unchanged_pages=unchanged_pages,
+            unchanged_extra_documents=unchanged_extra,
+        )
     except Exception as e:
         db.rollback()
         try:
@@ -775,6 +821,26 @@ async def handle_digest(data):
             sent=result.get("sent"),
             reason=result.get("reason"),
         )
+        # A period that did not reach every recipient is a warning, not a silent
+        # `done`: the operator's alert path reads these events, and the retry is
+        # the per-recipient row's (the next digest hour re-sends what is still
+        # `pending`), never a job retry — the digest profile has one attempt, so
+        # raising here would dead-letter the period instead of retrying it.
+        unsent = sum(
+            int(result.get(key) or 0) for key in ("pending", "sending", "dead")
+        )
+        if unsent:
+            log_event(
+                "digest.period_unsent",
+                level=logging.WARNING,
+                company_id=company_id,
+                period_start=str(period_start_raw),
+                sent=int(result.get("sent") or 0),
+                pending=int(result.get("pending") or 0),
+                sending=int(result.get("sending") or 0),
+                dead=int(result.get("dead") or 0),
+                retry=result.get("retry"),
+            )
     finally:
         db.close()
 
@@ -1247,6 +1313,17 @@ async def handle_insights(data):
             failed=result.get("failed"),
             calls=result.get("calls"),
         )
+        # A run that claimed conversations and labelled none of them is a
+        # provider outage, not a completed run: the batch rows are already
+        # `failed` and retryable, so failing the job lets the queue record the
+        # failure and retry on its own profile instead of settling `done` with
+        # nothing classified (V6-20 scenario 5). A partial run still settles —
+        # the unlabelled rows are retried by the next tick, as designed.
+        if result.get("failed") and not result.get("completed"):
+            raise insights.InsightsRunFailed(
+                "no conversation could be classified"
+                f" (claimed={result.get('claimed')}, failed={result.get('failed')})"
+            )
     finally:
         db.close()
 

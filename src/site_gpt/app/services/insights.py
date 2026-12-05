@@ -400,6 +400,17 @@ def _batches(items: list, size: int) -> list[list]:
     return [items[position : position + size] for position in range(0, len(items), size)]
 
 
+class InsightsRunFailed(RuntimeError):
+    """Every claimed conversation failed: the provider is unreachable.
+
+    `run_for_company` records a failed batch rather than raising, so one bad batch
+    cannot stop the others. The worker turns the total case — nothing classified
+    at all — into this error so the queue records a job failure and retries on its
+    own profile, instead of the run settling `done` while no label was written
+    (V6-20 scenario 5).
+    """
+
+
 def run_for_company(
     db: Session,
     company_id: UUID,

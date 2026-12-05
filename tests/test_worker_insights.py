@@ -287,7 +287,12 @@ class HandleInsightsTests(unittest.TestCase):
         )
         self.db.commit()
 
-        self._run(llm=_FakeLLM(error=RuntimeError("provider down")))
+        # A run that classified nothing is a provider outage, not a completed run:
+        # the handler now fails the job so the queue records it and retries
+        # (V6-20 scenario 5). The stored labels are what this case is about, and
+        # a failure must leave them readable rather than erase them.
+        with self.assertRaises(insights.InsightsRunFailed):
+            self._run(llm=_FakeLLM(error=RuntimeError("provider down")))
 
         row = self._rows()[0]
         self.assertEqual(row.status, "failed")
