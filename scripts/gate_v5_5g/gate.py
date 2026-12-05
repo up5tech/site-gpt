@@ -51,6 +51,8 @@ from uuid import uuid4
 
 import httpx
 import psycopg2
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
@@ -61,7 +63,7 @@ from sqlalchemy.orm import sessionmaker
 os.environ.pop("NO_PROXY", None)
 os.environ.pop("no_proxy", None)
 
-HEAD = "0b22b30bf930"
+ROOT = Path(__file__).resolve().parents[2]
 GATE_DB = os.getenv("GATE_DB", "v5_gate_5g")
 PG = os.getenv("GATE_PG", "postgresql://postgres:postgres@127.0.0.1:5432")
 WEBHOOK_SECRET = "whsec_gate_5g"
@@ -175,13 +177,29 @@ def _drop_database(name: str) -> None:
     _admin(f'DROP DATABASE IF EXISTS "{name}"')
 
 
+def _single_head() -> str:
+    """The one migration head this checkout carries.
+
+    Read from `alembic/versions` rather than pinned to a revision constant: the
+    literal `HEAD` went stale on every later migration (V6's M13 and M14 left
+    this check failing on a database that was correct), so the comparison is
+    against the chain the run itself upgraded, and a branched chain is refused
+    instead of silently picking one head.
+    """
+    script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
+    heads = script.get_heads()
+    if len(heads) != 1:
+        raise SystemExit(f"refusing to run: the migrations have {len(heads)} heads: {heads}")
+    return heads[0]
+
+
 def _run_alembic(database_url: str) -> None:
     env = {**os.environ, "DATABASE_URL": database_url}
     env.pop("NO_PROXY", None)
     env.pop("no_proxy", None)
     finished = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=Path(__file__).resolve().parents[2],
+        cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -350,8 +368,9 @@ def main() -> int:  # noqa: C901 - a runbook is one long function on purpose
 
     try:
         # -- 1. Schema ------------------------------------------------------
+        head = _single_head()
         version = db_scalar("select version_num from alembic_version")
-        check("single Alembic head is M12", version == HEAD, str(version))
+        check(f"the migrated database is at the single head {head}", version == head, str(version))
         for table in (
             "platform_owners",
             "platform_audit_logs",
