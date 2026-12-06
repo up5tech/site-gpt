@@ -24,3 +24,7 @@ trafilatura<3.0.0,>=2.0.0
 beautifulsoup4<5.0.0,>=4.14.3
 pypdf<5.0.0,>=4.0.0
 python-docx<2.0.0,>=1.1.0
+python-pptx<2.0.0,>=1.0.2
+youtube-transcript-api<2.0.0,>=1.2.2
+stripe<18.0.0,>=17.1.0
+boto3<2.0.0,>=1.42.0

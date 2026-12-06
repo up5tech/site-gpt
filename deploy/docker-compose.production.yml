@@ -43,11 +43,6 @@ services:
       - info
     env_file:
       - env/production.env
-    volumes:
-      # The durable upload volume, until the object-storage adapter exists
-      # (docs/architecture-v6.md §1). It has to be the SAME volume for every
-      # replica, so it is an external volume, not a per-container one.
-      - uploads:/app/uploads
     expose:
       - "8000"
     restart: unless-stopped
@@ -62,8 +57,6 @@ services:
     command: ["python", "-m", "site_gpt.app.worker"]
     env_file:
       - env/production.env
-    volumes:
-      - uploads:/app/uploads
     # The image's HEALTHCHECK probes the API's HTTP listener, which the
     # worker does not have.
     healthcheck:
@@ -93,12 +86,8 @@ services:
 
 networks:
   private:
-    # The provider's private network: the managed PostgreSQL and Redis are
-    # reachable only from here, and neither has a public listener.
+    # The provider's private network: the managed PostgreSQL, Redis and object
+    # storage are reachable only from here, and none of them has a public
+    # listener.
     external: true
     name: ${PRIVATE_NETWORK_NAME:?set PRIVATE_NETWORK_NAME to the provider's private network}
-
-volumes:
-  uploads:
-    external: true
-    name: ${UPLOADS_VOLUME_NAME:?set UPLOADS_VOLUME_NAME to the durable upload volume}

@@ -1,0 +1,4 @@
+# The staging rehearsal's evidence is produced on the environment under test
+# and belongs to the go/no-go record (V6-52) — it is never committed blind.
+*
+!.gitignore

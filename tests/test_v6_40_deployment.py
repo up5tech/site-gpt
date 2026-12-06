@@ -249,12 +249,22 @@ class ComposeTopologyTests(unittest.TestCase):
         self.assertIn("expose", api)
         self.assertIn("ports", self.staging["services"]["ingress"])
 
-    def test_the_upload_volume_is_a_named_volume_shared_by_both_units(self):
-        volumes = self.staging["volumes"]
-        self.assertIn("uploads", volumes)
-        for name in ("api", "worker"):
-            mounts = self.staging["services"][name]["volumes"]
-            self.assertIn("uploads:/app/uploads", mounts)
+    def test_the_uploaded_bytes_go_to_the_object_store(self):
+        # The rehearsal stands up an S3-compatible service in place of the
+        # managed bucket, so the rehearsal exercises the production path.
+        services = self.staging["services"]
+        self.assertIn("storage", services, "no object store in the rehearsal")
+        self.assertNotIn("ports", services["storage"], "the bucket must not be public")
+
+    def test_no_deployment_mounts_an_upload_volume(self):
+        # A volume is one host's disk: it is not shared between the API and the
+        # worker the way the bucket is, and it is not what D2 approved.
+        for compose in (self.staging, self.production):
+            self.assertNotIn("uploads", compose.get("volumes", {}))
+            for name in ("api", "worker"):
+                mounts = compose["services"][name].get("volumes") or []
+                for mount in mounts:
+                    self.assertNotIn("uploads", str(mount))
 
     def test_the_production_profile_starts_no_local_database_or_redis(self):
         services = self.production["services"]
@@ -486,6 +496,17 @@ class ExampleProfileTests(unittest.TestCase):
         for values in (self.staging, self.production):
             self.assertEqual(int(values["MAX_UPLOAD_MB"]), ceiling)
 
+    def test_both_profiles_select_the_object_store(self):
+        # The uploaded bytes go to the bucket in every deployment; the local
+        # backend is refused under the production profile.
+        for name, values in (("staging", self.staging), ("production", self.production)):
+            with self.subTest(profile=name):
+                self.assertEqual(values["STORAGE_BACKEND"], "s3")
+                self.assertTrue(values["OBJECT_STORAGE_BUCKET"])
+                self.assertTrue(values["OBJECT_STORAGE_PREFIX"])
+                self.assertTrue(values["OBJECT_STORAGE_ACCESS_KEY"])
+                self.assertTrue(values["OBJECT_STORAGE_SECRET_KEY"])
+
 
 class RunbookTests(unittest.TestCase):
     """The runbook has to say the things an operator cannot infer."""
@@ -523,9 +544,13 @@ class RunbookTests(unittest.TestCase):
         self.assertRegex(self.text, r"RPO\s*24")
         self.assertRegex(self.text, r"RTO\s*8")
 
-    def test_the_object_storage_gap_is_recorded(self):
-        self.assertIn("object-storage adapter", self.lower)
-        self.assertIn("no object-storage adapter", self.lower)
+    def test_the_object_store_state_is_recorded(self):
+        # The adapter landed, so the runbook has to say where the bytes go and
+        # that no volume is involved — not that no adapter exists.
+        self.assertIn("object storage", self.lower)
+        self.assertIn("storage adapter", self.lower)
+        self.assertIn("no upload volume", self.lower)
+        self.assertNotIn("no object-storage adapter", self.lower)
 
     def test_the_known_gaps_name_their_risk_rows(self):
         for row in ("R2", "R8", "R9", "R13"):

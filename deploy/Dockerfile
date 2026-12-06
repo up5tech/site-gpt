@@ -77,11 +77,12 @@ COPY --from=builder /app/alembic /app/alembic
 COPY --from=builder /app/alembic.ini /app/alembic.ini
 COPY --from=builder /app/pyproject.toml /app/pyproject.toml
 
-# `api/upload.py` and `services/retention.py` write to `uploads/` relative to
-# the working directory, so the durable volume is mounted at /app/uploads and
-# NO code change is needed for a container deployment. Docker seeds a fresh
-# named volume from this directory, including its ownership — that is why the
-# directory is created and chowned here.
+# The uploaded bytes live in object storage (D2), reached through the storage
+# adapter (`services/storage.py`), so a deployment needs no upload volume: the
+# API and the worker address the same bucket over the private network. This
+# directory is the local backend's fallback — the development default and the
+# local backend's root — so it is still created and owned by the
+# unprivileged account.
 RUN mkdir -p /app/uploads && chown -R app:app /app/uploads
 
 USER app

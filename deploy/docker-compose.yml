@@ -7,12 +7,20 @@
 #                                     ->  worker   (no inbound path at all)
 #   db      PostgreSQL + pgvector    (stands in for the managed instance)
 #   redis   the queue, the limiter, the counters
+#   storage an S3-compatible bucket   (stands in for the managed bucket)
 #
 # It is NOT the production deployment: production runs the same image against
-# the managed PostgreSQL and Redis, terminates TLS at the managed ingress and
-# pins the image by digest — that is deploy/docker-compose.production.yml.
-# The two never share a file: one configuration that "works in both" would
-# hide the difference between a rehearsal and a deployment.
+# the managed PostgreSQL, Redis and object storage, terminates TLS at the
+# managed ingress and pins the image by digest — that is
+# deploy/docker-compose.production.yml. The two never share a file: one
+# configuration that "works in both" would hide the difference between a
+# rehearsal and a deployment.
+#
+# The uploaded bytes go to the object store through the storage adapter
+# (src/site_gpt/app/services/storage.py) in BOTH files. There is no upload
+# volume anywhere: a volume would be one host's disk, which is exactly what
+# D2 does not approve, and it is not shared between the API and the worker
+# the way the bucket is.
 #
 # Usage (from the repository root):
 #
@@ -74,6 +82,49 @@ services:
     networks:
       - private
 
+  # --- Object storage ------------------------------------------------------
+  # The managed bucket of the approved topology, stood up locally: an
+  # S3-compatible service the application addresses through the storage
+  # adapter, with the same key layout, the same prefix and the same client
+  # it uses in production. It has no published port — it is on the private
+  # network only, like the managed bucket.
+  #
+  # rustFS is used because it is small, starts in seconds and speaks the S3
+  # API; any S3-compatible service (MinIO, AWS S3) works the same way, and
+  # the application is pointed at it with OBJECT_STORAGE_ENDPOINT.
+  storage:
+    image: rustfs/rustfs:latest
+    env_file:
+      - env/staging.env
+    volumes:
+      - storage:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - private
+
+  # --- The bucket itself ---------------------------------------------------
+  # A bucket has to exist before an object can be written to it. The managed
+  # deployment creates it through the provider's console or API; the
+  # rehearsal does it here, with the same client the application uses, so the
+  # step is identical and idempotent — an existing bucket is left alone.
+  storage-init:
+    image: site-gpt:${SITE_GPT_TAG:-staging}
+    command: ["python", "-m", "site_gpt.app.cli.init_bucket"]
+    env_file:
+      - env/staging.env
+    depends_on:
+      storage:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - private
+
   # --- API -----------------------------------------------------------------
   # The port is exposed to the private network only; the ingress is the
   # single public entry point.
@@ -98,11 +149,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    volumes:
-      # The durable upload volume. `api/upload.py` writes to `uploads/`
-      # relative to the working directory, which is /app in the image, so the
-      # mount point needs no code change.
-      - uploads:/app/uploads
+      storage-init:
+        condition: service_completed_successfully
     expose:
       - "8000"
     restart: unless-stopped
@@ -111,7 +159,8 @@ services:
 
   # --- Worker --------------------------------------------------------------
   # The second deploy unit, from the same image and the same commit. It has
-  # no inbound path: it reaches the database and Redis and nothing else.
+  # no inbound path: it reaches the database, Redis and the bucket and
+  # nothing else.
   worker:
     build:
       context: ..
@@ -125,8 +174,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    volumes:
-      - uploads:/app/uploads
+      storage-init:
+        condition: service_completed_successfully
     # The image's HEALTHCHECK probes the API's HTTP listener, which the
     # worker does not have.
     healthcheck:
@@ -159,8 +208,6 @@ networks:
     driver: bridge
 
 volumes:
-  # The upload volume. Durable across a redeploy, which is the point: the
-  # object-storage adapter does not exist yet (docs/architecture-v6.md §1).
-  uploads:
   pgdata:
   redisdata:
+  storage:

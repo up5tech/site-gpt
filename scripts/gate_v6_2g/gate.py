@@ -374,6 +374,17 @@ MANAGED_ENV = {
     "API_KEY_PEPPER",
     "INTEGRATION_WEBHOOK_SECRET",
     "TRUSTED_PROXY_IPS",
+    # The uploaded bytes live in a store (V6-40). The gate has no bucket, so
+    # it pins the local backend and says explicitly that it stands in for the
+    # bucket — the production replica runs the production profile, which
+    # refuses the local backend without that statement.
+    "STORAGE_BACKEND",
+    "ALLOW_LOCAL_UPLOAD_STORAGE",
+    "OBJECT_STORAGE_BUCKET",
+    "OBJECT_STORAGE_ENDPOINT",
+    "OBJECT_STORAGE_ACCESS_KEY",
+    "OBJECT_STORAGE_SECRET_KEY",
+    "OBJECT_STORAGE_PREFIX",
 }
 
 
@@ -414,6 +425,9 @@ class Gate:
             "OPS_EXPECTED_WORKERS": str(
                 self.expected_workers if expected_workers is None else expected_workers
             ),
+            # The gate has no bucket, so the uploaded bytes go to the local
+            # backend. The production replica below says so explicitly.
+            "STORAGE_BACKEND": "local",
         }
         if target.password:
             env["REDIS_PASSWORD"] = target.password
@@ -1921,6 +1935,10 @@ def spawn_topology(gate: Gate) -> str:
             "API_KEY_PEPPER": "gate-v6-2g-pepper",
             "INTEGRATION_WEBHOOK_SECRET": "gate-v6-2g-webhook-secret",
             "TRUSTED_PROXY_IPS": "127.0.0.1",
+            # The gate has no object store, so the production replica keeps the
+            # bytes on its own disk and says so — the production profile
+            # refuses the local backend without that statement.
+            "ALLOW_LOCAL_UPLOAD_STORAGE": "true",
         },
     )
     production = gate.start_api("api-prod", env=production_env)

@@ -21,8 +21,8 @@ ingress.
 | File | Role |
 |---|---|
 | `deploy/Dockerfile` | One immutable image for **both** deploy units. The API runs `site_gpt.app.main:app` under uvicorn; the worker runs `python -m site_gpt.app.worker`. Same commit, same image, different command. |
-| `deploy/docker-compose.yml` | The **staging / rehearsal** environment: PostgreSQL + pgvector, Redis, API, worker and an ingress on one host. Plain HTTP. |
-| `deploy/docker-compose.production.yml` | The **production** environment: the same image by digest, **no** local database or Redis (the managed ones instead), and an ingress that terminates TLS. |
+| `deploy/docker-compose.yml` | The **staging / rehearsal** environment: PostgreSQL + pgvector, Redis, an S3-compatible **object store**, API, worker and an ingress on one host. Plain HTTP. |
+| `deploy/docker-compose.production.yml` | The **production** environment: the same image by digest, **no** local database, Redis or object store (the managed ones instead), and an ingress that terminates TLS. |
 | `deploy/nginx/ingress.conf`, `deploy/nginx/ingress.production.conf` | The two ingress shapes (routing, forwarded headers, no buffering on the streaming routes, the 20 MB body ceiling). |
 | `deploy/env/staging.env.example`, `deploy/env/production.env.example` | The two profiles, **placeholders only**. |
 
@@ -35,9 +35,11 @@ different build from the API it shares a database with.
 1. **A container host** with Docker Engine and the Compose plugin (this
    repository is verified against Docker 29.x / Compose v5.x). No Python, Node
    or `uv` is needed on the host: everything runs in images.
-2. **A managed PostgreSQL with pgvector** and **a managed Redis** for
-   production (D2). Both private-network only, both with credentials from the
-   secret store. The rehearsal stands local containers up instead.
+2. **A managed PostgreSQL with pgvector**, **a managed Redis** and **a managed
+   object store** for production (D2). All three private-network only, all
+   three with credentials from the secret store. The rehearsal stands local
+   containers up instead — the object store as an S3-compatible service
+   (`rustfs`) with the same key layout the application uses in production.
 3. **A secret store** holding the values in §3. The repository never carries
    them; the committed example files carry placeholders only, and
    `tests/test_v6_40_deployment.py` fails if a credential-shaped value ever
@@ -70,6 +72,9 @@ issue. These are the settings it refuses to start without:
 | `DOCS_ENABLED` | `false` — `/docs`, `/redoc` and `/openapi.json` stay closed | fixed |
 | `OPERATOR_ALLOWED_NETWORKS` | only required when `PLATFORM_CONSOLE_ENABLED=true`: a valid, non-blanket list | the operator network (not needed while the console is off) |
 | `REDIS_SOCKET_TIMEOUT_SECONDS` | strictly above `INBOX_STREAM_HEARTBEAT_SECONDS` | fixed (30 s against a 15 s heartbeat) |
+| `STORAGE_BACKEND` | `s3` — the uploaded bytes live in object storage (D2). The local backend is one host's disk and is refused unless `ALLOW_LOCAL_UPLOAD_STORAGE=true` says the deployment stands in for the bucket | fixed |
+| `OBJECT_STORAGE_BUCKET` | the bucket the uploaded objects are written to | the managed bucket's name |
+| `OBJECT_STORAGE_ACCESS_KEY` / `OBJECT_STORAGE_SECRET_KEY` | both set, or neither (the ambient credential chain). Half a pair is refused | the secret store, or the instance role |
 
 `OPS_STATUS_TOKEN` is **not** on that list on purpose: an unset token makes
 `GET /api/ops/status` answer 404, so it exposes nothing. But a production
@@ -85,8 +90,8 @@ arrives as environment variables at run time, from two places:
   committed example and filled from the secret store. It is excluded by
   `deploy/env/.gitignore` and must never be committed;
 * the **shell / process environment** — for the values the host injects
-  directly (`SITE_GPT_IMAGE`, `PRIVATE_NETWORK_NAME`, `UPLOADS_VOLUME_NAME`,
-  and the database password for the rehearsal's own PostgreSQL).
+  directly (`SITE_GPT_IMAGE`, `PRIVATE_NETWORK_NAME`, and the database
+  password for the rehearsal's own PostgreSQL).
 
 Concretely:
 
@@ -109,6 +114,40 @@ environment variables only, and every setting in §3.1 is one.
 > **Never** put a secret in a `VITE_` variable. Vite inlines those into the
 > SPA bundle at build time; `tests/test_frontend_bundle_secrets.py` scans the
 > built bundle for exactly that.
+
+### 3.3 Where the uploaded bytes go
+
+The uploaded bytes live in **object storage** (D2), reached through the
+storage adapter (`src/site_gpt/app/services/storage.py`). The API writes an
+object, the worker reads it back to extract the text, and the retention purge
+deletes it — all three through the same store, addressed by the same key.
+
+| Setting | What it is |
+|---|---|
+| `STORAGE_BACKEND` | `s3` in every deployment. `local` keeps the bytes on the host's disk; it is refused under the production profile unless `ALLOW_LOCAL_UPLOAD_STORAGE=true` says the deployment stands in for the bucket. |
+| `OBJECT_STORAGE_ENDPOINT` | the address of the S3-compatible service. Empty means the provider's own endpoint (AWS S3); a self-hosted MinIO or rustFS needs its address. |
+| `OBJECT_STORAGE_REGION` | the bucket's region. |
+| `OBJECT_STORAGE_BUCKET` | the bucket name. It has to exist before the first upload. |
+| `OBJECT_STORAGE_PREFIX` | the prefix every object is written under inside the bucket (`uploads`), so one bucket can hold the application's objects without colliding with anything else. |
+| `OBJECT_STORAGE_ACCESS_KEY` / `OBJECT_STORAGE_SECRET_KEY` | the credentials. Both empty means the ambient credential chain (an instance role, the shared configuration), which is what a managed deployment should prefer over a static key. |
+
+Two things follow from this, and both are checked by
+`tests/test_v6_40_deployment.py`:
+
+* **there is no upload volume.** A volume is one host's disk: it is not shared
+  between the API and the worker the way a bucket is, and it is not what D2
+  approved. The rehearsal's object store (`rustfs`, in
+  `deploy/docker-compose.yml`) stands in for the managed bucket, with the same
+  key layout and the same client.
+* **the bucket is a deployment dependency, not an application detail.** Create
+  it through the provider's console or API before the first upload. The
+  rehearsal does it with a one-shot service that runs the application's own
+  client (`python -m site_gpt.app.cli.init_bucket`), which is idempotent.
+
+The keys are flat, uuid-named object names (`<uuid4 hex><ext>`) — the same
+shape `attachments.file_url` has always had — so no migration was needed and
+every existing row keeps pointing at its bytes. A key that would escape the
+store (an absolute path, a `..` segment) is refused, never repaired.
 
 ## 4. Build and artifact
 
@@ -137,8 +176,9 @@ What the build guarantees, and what to check before promoting:
 * the working directory holds `src/`, `alembic/` and `alembic.ini`, because
   the application reads `./src/site_gpt/app/scripts/widget.js` and Alembic
   resolves `./alembic` relative to it;
-* the upload directory `/app/uploads` exists and belongs to that user, so the
-  durable volume needs no code change.
+* the upload directory `/app/uploads` exists and belongs to that user. It is
+  the **local backend's** fallback root, not a volume mount: the uploaded
+  bytes go to object storage (§3.3).
 
 > **One repository file is needed before the first build, and it lives at the
 > repository root.** The build context is the repository root, so without a
@@ -180,7 +220,6 @@ Promotion to production is a promotion of the **digest**, not a rebuild:
 # on the production host
 export SITE_GPT_IMAGE="registry.example.com/site-gpt@sha256:<the promoted digest>"
 export PRIVATE_NETWORK_NAME="<the provider's private network>"
-export UPLOADS_VOLUME_NAME="<the durable upload volume>"
 ```
 
 ## 5. Deploy order
@@ -484,7 +523,29 @@ docker compose -f deploy/docker-compose.yml ps
 OPS_STATUS_TOKEN="$(grep '^OPS_STATUS_TOKEN=' deploy/env/staging.env | cut -d= -f2)" \
 OPS_STATUS_URLS="http://localhost:8080" \
   uv run python scripts/ops_status.py
+
+# 7. the end-to-end rehearsal (V6-50) against the environment that exists
+V6_50_CONFIRM=staging \
+V6_50_API_URL="http://localhost:8080" \
+V6_50_BASE_URL="http://localhost:8080" \
+V6_50_OPS_TOKEN="$(grep '^OPS_STATUS_TOKEN=' deploy/env/staging.env | cut -d= -f2)" \
+  uv run python scripts/v6_50/rehearse_staging.py
 ```
+
+Step 7 is the rehearsal itself: it drives the environment through the
+journey V6-50 names and writes the evidence the go/no-go record points at. Its
+checklist, its expected results and its sign-off block are in
+[`docs/staging-rehearsal-v6.md`](staging-rehearsal-v6.md); four of its
+twenty-seven steps — a worker restart, an injected fault, a restore and a
+rollback — are the operator's to perform and record, and they are *blocked*
+rather than passed until that record exists.
+
+Before the environment exists, the same checklist can be rehearsed on a
+disposable local stack — `uv run python scripts/v6_50/run_preflight.py` — which
+is how its expected results were checked before the first staging run. That
+pre-flight is **not** staging evidence: it runs on throwaway infrastructure
+with a stand-in provider, and its four operator steps are deferred, never
+attested.
 
 Step 4 can also be run before step 3's API is up; `docker compose run` starts
 the database and Redis it depends on.
@@ -511,18 +572,29 @@ values of the example profile:
 | the external check | `OPS_STATUS_URLS=… uv run python scripts/ops_status.py` | exit 0, no critical alert |
 | the SPA and the widget | `curl http://localhost:8080/` and `/widget.js` | 200 through the ingress |
 
+A second rehearsal, on **2026-12-06**, added the object store and ran the
+upload path through it:
+
+| Step | Command | Observed |
+|---|---|---|
+| the stack | `docker compose -f deploy/docker-compose.yml up -d --build` | PostgreSQL + pgvector, Redis, the S3-compatible object store (healthy), the one-shot bucket initializer (`bucket site-gpt created`), the API (healthy under the production profile), the worker and the ingress all started — with **no upload volume** |
+| the boot line | the API's structured log | `storage.configured` with `backend: s3`, the bucket, the prefix and the endpoint — and no credential |
+| the upload | register → token → `POST /api/uploads/` with a `.txt` file | 200; the object appeared in the bucket as `uploads/<uuid>.txt` with the exact bytes, and the API container's own `/app/uploads` directory stayed **empty** |
+| the worker's read | the worker container materializing that key | the worker read the object back out of the bucket and extracted its text — the two deploy units share the store, not a disk |
+| the production manifest | `docker compose -f deploy/docker-compose.production.yml config` | valid, and it mounts **no** upload volume |
+
 The rehearsal earned its keep: it found that the API locations had no
 `proxy_pass`, so nginx served them as static files and answered **404 for
 every API route**. That is fixed, and `tests/test_v6_40_deployment.py` now
 pins it.
 
-This rehearsal used placeholder secrets, a local PostgreSQL and a local
-Redis. It is **not** a staging environment and it is not evidence for any of
-the following:
+This rehearsal used placeholder secrets, a local PostgreSQL, a local Redis and
+a local object store. It is **not** a staging environment and it is not
+evidence for any of the following:
 
 * TLS termination and the managed ingress;
-* the managed PostgreSQL and Redis, and the durability settings read back
-  from them (§8.2);
+* the managed PostgreSQL, Redis and object store, and the durability settings
+  read back from them (§8.2);
 * the digest-promoted artifact, and a deployment with more than one API
   replica;
 * the streaming routes with real traffic — the ingress configuration is
@@ -537,7 +609,7 @@ belongs, and each is a launch-blocking item for somebody else.
 
 | Gap | What it means in this deployment | Recorded in |
 |---|---|---|
-| **No object-storage adapter.** D2 names object storage as the target for uploaded bytes; `api/upload.py` writes to the local `uploads/` directory and `services/retention.py` unlinks from it. No adapter exists. | Uploads land in the durable named volume `/app/uploads` (shared by the API and the worker, so a redeploy does not lose them) — that is the interim, not the target. It is **one host's disk**: it is not replicated across replicas' hosts, and it is not backed up by this page. | [`docs/architecture-v6.md`](architecture-v6.md) §1 (components) and §6 item 1; D2's own record in [`docs/preflight-v6.md`](preflight-v6.md). |
+| **The managed object store is not provisioned yet.** The object-storage adapter exists and both deployment files route the uploaded bytes through it (§3.3), but the real bucket, its credentials and its bucket-level backup belong to the provider's console. | The rehearsal stands up an S3-compatible service in place of the managed bucket. A production deployment needs a real bucket, created before the first upload, with the credentials in the secret store and a backup that covers it (`docs/backup-restore-v6.md`). | D2's record in [`docs/preflight-v6.md`](preflight-v6.md); [`docs/architecture-v6.md`](architecture-v6.md) §1 (components) and §6 item 1. |
 | **Uploads are admin-only, format-limited and unscanned.** D6 restricted uploads to tenant administrators and the parser-supported formats (PDF, DOCX, PPTX, TXT/Markdown, HTML) under the 20 MB ceiling; there is no scanner and no quarantine. | The ingress's 20 MB ceiling and the application's extension allowlist are the only controls. A malicious file could still reach a parser. | risk row **R9** (accept-with-owner-and-expiry, expiry 2027-02-28) in [`docs/risk-register-v6.md`](risk-register-v6.md). |
 | **The platform console is off.** D5 keeps `PLATFORM_CONSOLE_ENABLED=false`; every `/api/platform` route answers 404 and a production boot refuses to start with the switch on and no valid `OPERATOR_ALLOWED_NETWORKS` list. | There is no operator console to deploy, and the operator path is `scripts/platform_owner.py` plus the database. | risk row **R2** in [`docs/risk-register-v6.md`](risk-register-v6.md). |
 | **Tenant MFA/SSO is deferred.** D13 defers a second factor, SSO and origin-bound widget authentication to 2027-02-28; `SESSION_TOKEN_MODE` and `EMBED_TOKEN_MODE` stay `compat` and the API says so once at boot. | The deployment must not claim a second factor anywhere in its copy. | risk row **R13** in [`docs/risk-register-v6.md`](risk-register-v6.md). |

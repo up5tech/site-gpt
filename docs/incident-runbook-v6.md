@@ -351,16 +351,20 @@ df -h <uploads-volume>       # the volume, not the container's writable layer
 2. **A remote import** (`/url`, `/youtube`, `/notion`, `/google-drive`) fetches the
    bytes first and checks the format on the **fetched** name, so a link to an
    unsupported type is refused the same way.
-3. **A volume that fills up** is a capacity problem, not a bug: the upload volume is
-   a durable volume, and an expired upload loses its row, its file, its extracted
-   text and its embeddings together under the company's `retention_days` policy.
+3. **A store that fills up** is a capacity problem, not a bug: the uploaded bytes
+   live in the object store (V6-40), the bucket has its own quota and its own
+   cost, and an expired upload loses its row, its object, its extracted text
+   and its embeddings together under the company's `retention_days` policy.
 4. **There is no malware scanner.** A file can reach a parser and its extracted
    text (a recorded residual owned to 2027-02-28). If a suspicious file is reported,
-   delete the attachment row and its file, and tell the tenant not to re-upload it
+   delete the attachment row and its object, and tell the tenant not to re-upload it
    until the scanner question is settled.
-5. The **object-storage adapter does not exist** yet: uploads land on the local
-   volume. A deployment that loses the volume loses the files, so the volume's
-   backup is part of the restore procedure ([`docs/backup-restore-v6.md`](backup-restore-v6.md)).
+5. **The uploaded bytes live in object storage** (`services/storage.py`), so a
+   deployment loses them only if the bucket does. The bucket's own copy is
+   part of the restore procedure
+   ([`docs/backup-restore-v6.md`](backup-restore-v6.md)), and an unreachable
+   bucket makes **uploads fail** (the API answers 5xx) while everything else
+   keeps working — the store is only on the upload, ingest and purge paths.
 
 **Verification.** A supported file under 20 MB uploads successfully as an admin; an
 unsupported format is refused with 400 and leaves no row and no file; the answers

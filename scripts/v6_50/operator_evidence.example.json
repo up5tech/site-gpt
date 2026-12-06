@@ -1,0 +1,27 @@
+{
+  "environment": "staging",
+  "operator": "REPLACE_ME — the person who ran the rehearsal",
+  "run_at": "REPLACE_ME — when the four steps below were observed (UTC)",
+  "steps": {
+    "worker-restart-retry": {
+      "status": "pass",
+      "observed": "REPLACE_ME — what happened: the worker was restarted, the queued job was claimed again, the failed job was retried and the heartbeat returned in N s",
+      "evidence": "REPLACE_ME — where the log, the ticket or the screenshot is"
+    },
+    "alerting-injection": {
+      "status": "pass",
+      "observed": "REPLACE_ME — what happened: the dependency was stopped, the intended alert appeared in the operator snapshot and it cleared when the dependency came back",
+      "evidence": "REPLACE_ME — where the snapshot, the alert or the ticket is"
+    },
+    "restore": {
+      "status": "pass",
+      "observed": "REPLACE_ME — what happened: the recovery point, how long the restore took, that the row counts and the upload-to-row check matched and that the restored application answered",
+      "evidence": "REPLACE_ME — where the restore log is"
+    },
+    "rollback": {
+      "status": "pass",
+      "observed": "REPLACE_ME — what happened: the previous artifact served the expanded schema, read the data the current release wrote, lost no row and the new tables were left alone",
+      "evidence": "REPLACE_ME — where the deploy log or the ticket is"
+    }
+  }
+}

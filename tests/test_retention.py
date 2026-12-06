@@ -20,7 +20,7 @@ from sqlalchemy.orm import sessionmaker
 
 from site_gpt.app import models
 from site_gpt.app.db.base import Base
-from site_gpt.app.services import retention
+from site_gpt.app.services import retention, storage
 
 NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
 TABLES = [
@@ -1220,7 +1220,7 @@ class UploadDeleteEventTests(unittest.TestCase):
     """A stuck or hostile upload deletion is visible and never raises."""
 
     def test_a_file_that_cannot_be_deleted_is_logged(self):
-        with patch.object(retention.os, "remove", side_effect=OSError("disk full")):
+        with patch.object(storage.os, "remove", side_effect=OSError("disk full")):
             with self.assertLogs("site_gpt.app", level="WARNING") as captured:
                 removed = retention._remove_upload_file("abc123.pdf")
 
@@ -1237,7 +1237,7 @@ class UploadDeleteEventTests(unittest.TestCase):
     def test_a_missing_file_is_not_a_failure(self):
         # The purge must stay idempotent: a row whose bytes are already gone is
         # cleaned up, not reported as an error on every run.
-        with patch.object(retention.os, "remove", side_effect=FileNotFoundError):
+        with patch.object(storage.os, "remove", side_effect=FileNotFoundError):
             self.assertFalse(retention._remove_upload_file("gone.pdf"))
 
     def test_a_key_outside_the_upload_root_is_refused(self):

@@ -32,7 +32,6 @@ The rules this module holds:
 """
 
 import logging
-import os
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -40,7 +39,7 @@ from sqlalchemy import and_, false, or_, select
 from sqlalchemy.orm import Session
 
 from site_gpt.app import models
-from site_gpt.app.services import company_settings
+from site_gpt.app.services import company_settings, storage
 
 from site_gpt.app.core.config import DELIVERY_RETENTION_DAYS
 from site_gpt.app.core.logging import log_event, log_exception
@@ -77,10 +76,11 @@ SCOPED_BY_COMPANY: tuple[tuple[str, type], ...] = (
     ("topic_cluster_runs", models.TopicClusterRun),
 )
 
-# Where uploaded bytes live. Matches `api/upload.py` and `worker.py`, which both
-# build `uploads/<attachment.file_url>`: one constant here stays honest because the
-# other two would have to change together anyway.
-UPLOAD_ROOT = "uploads"
+# Where uploaded bytes live. The local backend writes them under this
+# directory; the S3 backend puts the same keys in the bucket. The purge reads
+# the key out of the row and hands it to the store, so the two cannot drift
+# apart — the name is kept here because it is also the local backend's root.
+UPLOAD_ROOT = storage.UPLOAD_ROOT
 
 
 def parse_retention_days(raw: str | int | None) -> int:
@@ -267,28 +267,28 @@ def document_expiry(
 def _remove_upload_file(file_url: str | None) -> bool:
     """Delete the bytes behind an attachment row. Never raises.
 
-    `file_url` comes from the database, but it is still validated: a row holding
-    `../` must not let a purge delete outside `uploads/`.
+    `file_url` comes from the database, but it is still validated: a row
+    holding `../` must not let a purge delete outside the store. The store
+    refuses such a key, and so does this function, so the refusal is reported
+    as the same event the local path always reported.
     """
     if not file_url:
         return False
-    root = os.path.normpath(UPLOAD_ROOT)
-    path = os.path.normpath(os.path.join(root, file_url))
-    if not path.startswith(root + os.sep):
+    backend = storage.get_storage(local_root=UPLOAD_ROOT)
+    path = ""
+    try:
+        path = backend.display_path(file_url)
+        return backend.delete(file_url)
+    except storage.UnsafeStorageKey:
         log_event(
             "retention.refused_unsafe_key",
             level=logging.WARNING,
-            root=root,
+            root=UPLOAD_ROOT,
             file_url=file_url,
         )
         return False
-    try:
-        os.remove(path)
-        return True
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        # A stuck file must not stop the database purge; the next run retries it.
+    except (OSError, storage.StorageError) as exc:
+        # A stuck object must not stop the database purge; the next run retries it.
         log_exception(
             "retention.file_delete_failed", exc, level=logging.WARNING, path=path
         )

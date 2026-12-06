@@ -385,6 +385,35 @@ RAG_MAX_DISTANCE = float(os.getenv("RAG_MAX_DISTANCE", "0.6"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
+# --- uploaded bytes: the store they live in (V6-40, D2) ---------------------
+# `local` keeps the bytes on this host, in `uploads/` — the development default
+# and the rehearsal's stand-in for the bucket. `s3` sends them to an
+# S3-compatible endpoint (AWS S3, MinIO, rustFS, ...), which is the approved
+# target for the managed deployment. The choice is made at boot, not per
+# request, so the API and the worker always address the same store.
+STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()
+# The endpoint of the S3-compatible service. Empty means the provider's own
+# endpoint (real AWS S3); a self-hosted MinIO or rustFS needs its address.
+OBJECT_STORAGE_ENDPOINT = os.getenv("OBJECT_STORAGE_ENDPOINT", "").strip()
+OBJECT_STORAGE_REGION = os.getenv("OBJECT_STORAGE_REGION", "us-east-1").strip()
+OBJECT_STORAGE_BUCKET = os.getenv("OBJECT_STORAGE_BUCKET", "").strip()
+# Credentials for the bucket. Both empty means the ambient credential chain
+# (an instance role, the shared configuration) — which is what the managed
+# deployment should prefer over a static key. Only one of the two set is a
+# mistake the production validator refuses by name.
+OBJECT_STORAGE_ACCESS_KEY = os.getenv("OBJECT_STORAGE_ACCESS_KEY", "").strip()
+OBJECT_STORAGE_SECRET_KEY = os.getenv("OBJECT_STORAGE_SECRET_KEY", "").strip()
+# Every object is written under this prefix inside the bucket, so one bucket
+# can hold the application's objects without colliding with anything else.
+OBJECT_STORAGE_PREFIX = os.getenv("OBJECT_STORAGE_PREFIX", "uploads").strip("/")
+# The rehearsal keeps the bytes on the rehearsal host's disk (the named volume
+# stands in for the bucket), so it needs to be allowed to run the local
+# backend under the production profile. Production does not set it: there, the
+# local backend is one host's disk, which is exactly what D2 does not approve.
+ALLOW_LOCAL_UPLOAD_STORAGE = os.getenv(
+    "ALLOW_LOCAL_UPLOAD_STORAGE", "false"
+).strip().lower() in ("1", "true", "yes", "on")
+
 # Most pages one sitemap sync may create. A sitemap can list tens of thousands of
 # URLs; without a cap a single click creates all of them and the next ingest
 # crawls every one. Repeated syncs keep adding where the last one stopped.
@@ -530,7 +559,66 @@ def _production_values() -> dict[str, Any]:
         "OPERATOR_ALLOWED_NETWORKS": OPERATOR_ALLOWED_NETWORKS,
         "REDIS_SOCKET_TIMEOUT_SECONDS": REDIS_SOCKET_TIMEOUT_SECONDS,
         "INBOX_STREAM_HEARTBEAT_SECONDS": INBOX_STREAM_HEARTBEAT_SECONDS,
+        "STORAGE_BACKEND": STORAGE_BACKEND,
+        "OBJECT_STORAGE_BUCKET": OBJECT_STORAGE_BUCKET,
+        "OBJECT_STORAGE_ENDPOINT": OBJECT_STORAGE_ENDPOINT,
+        "OBJECT_STORAGE_ACCESS_KEY": OBJECT_STORAGE_ACCESS_KEY,
+        "OBJECT_STORAGE_SECRET_KEY": OBJECT_STORAGE_SECRET_KEY,
+        "ALLOW_LOCAL_UPLOAD_STORAGE": ALLOW_LOCAL_UPLOAD_STORAGE,
     }
+
+
+def storage_config_errors(
+    values: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """The names of the settings the chosen upload store needs (V6-40, D2).
+
+    Names only, like every other rule here: a refused boot must be pasteable
+    into an issue without leaking an endpoint, a bucket name or a key.
+
+    A mapping that does not mention `STORAGE_BACKEND` is treated as "not
+    described" and is skipped, so a caller that checks a partial profile is
+    never told about a store it never named.
+
+    Two things are refused:
+
+    * the **local** backend under the production profile. One host's disk is
+      not the approved topology — it is not shared between replicas and it is
+      not backed up. `ALLOW_LOCAL_UPLOAD_STORAGE=true` is the rehearsal's
+      explicit opt-out (its named volume stands in for the bucket); nothing
+      else sets it.
+    * an **S3** backend without a bucket, or with only one half of a
+      credential pair. Both are the failure modes that look configured and
+      fail at the first upload instead of at boot.
+    """
+    source = _production_values() if values is None else values
+    if "STORAGE_BACKEND" not in source:
+        return []
+
+    backend = str(source.get("STORAGE_BACKEND") or "").strip().lower()
+    problems: list[str] = []
+
+    if backend in {"", "local", "file", "filesystem", "disk"}:
+        if not _truthy(source.get("ALLOW_LOCAL_UPLOAD_STORAGE")):
+            problems.append("STORAGE_BACKEND")
+        return problems
+
+    if backend not in {"s3", "object", "object-storage", "minio"}:
+        problems.append("STORAGE_BACKEND")
+        return problems
+
+    if not str(source.get("OBJECT_STORAGE_BUCKET") or "").strip():
+        problems.append("OBJECT_STORAGE_BUCKET")
+
+    access_key = str(source.get("OBJECT_STORAGE_ACCESS_KEY") or "").strip()
+    secret_key = str(source.get("OBJECT_STORAGE_SECRET_KEY") or "").strip()
+    if bool(access_key) != bool(secret_key):
+        # Half a credential pair is a misconfiguration, not an ambient chain:
+        # the pair is either complete or absent.
+        problems.append("OBJECT_STORAGE_ACCESS_KEY")
+        problems.append("OBJECT_STORAGE_SECRET_KEY")
+
+    return problems
 
 
 def production_config_errors(
@@ -592,6 +680,12 @@ def production_config_errors(
     else:
         if socket_timeout <= stream_heartbeat:
             problems.append("REDIS_SOCKET_TIMEOUT_SECONDS")
+
+    # V6-40 (D2): in production the uploaded bytes live in object storage. The
+    # local backend is one host's disk — not shared between replicas, not
+    # backed up — so it is refused by name unless the deployment says
+    # explicitly that it stands in for the bucket.
+    problems.extend(storage_config_errors(source))
 
     return problems
 

@@ -45,6 +45,7 @@ from site_gpt.app.services import (
     insights,
     job_queue,
     retention,
+    storage,
     topics,
 )
 from site_gpt.app.services.integrations import (
@@ -622,9 +623,14 @@ async def handle_ingest(data):
                 .all()
             )
             for att in attachments:
-                file_path = os.path.join("uploads", att.file_url)
                 try:
-                    file_text = extract_text_from_file(file_path, att.filename)
+                    # The parser reads from the filesystem, so the store hands
+                    # over a path: the file itself for the local backend, a
+                    # temporary copy for the bucket.
+                    with storage.get_storage().materialized(
+                        att.file_url
+                    ) as file_path:
+                        file_text = extract_text_from_file(file_path, att.filename)
                     if file_text and file_text.strip():
                         text_parts.append(file_text)
                 except Exception as e:

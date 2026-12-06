@@ -1,4 +1,4 @@
-import os
+import logging
 from typing import List
 from uuid import UUID
 
@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from site_gpt.app import models
 from site_gpt.app.core.auth import get_current_user
+from site_gpt.app.core.logging import log_exception
 from site_gpt.app.db.session import get_db
 from site_gpt.app.schemas.app import PaginatedResponse
 from site_gpt.app.schemas.extra_document import (
@@ -15,8 +16,29 @@ from site_gpt.app.schemas.extra_document import (
     ExtraDocumentRes,
     ExtraDocumentUpdate,
 )
+from site_gpt.app.services import storage
 
 router = APIRouter()
+
+
+def _delete_attachment_bytes(attachment: models.Attachment) -> None:
+    """Remove an attachment's bytes from the configured store. Never raises.
+
+    The row is deleted whatever happens to the bytes: an object that cannot be
+    removed is reaped by the retention purge, and a failure here must not
+    leave the document holding a row the user asked to remove.
+    """
+    try:
+        backend = storage.get_storage()
+        if backend.exists(attachment.file_url):
+            backend.delete(attachment.file_url)
+    except (OSError, storage.StorageError) as exc:
+        log_exception(
+            "extra_document.file_delete_failed",
+            exc,
+            level=logging.WARNING,
+            attachment_id=str(attachment.id),
+        )
 
 
 @router.get("/", response_model=PaginatedResponse)
@@ -187,10 +209,8 @@ def update_extra_document(
                     .first()
                 )
                 if attachment:
-                    # delete file
-                    file_path = f"uploads/{attachment.file_url}"
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
+                    # delete the bytes from the store
+                    _delete_attachment_bytes(attachment)
                     # delete from db
                     db.delete(attachment)
             db.commit()

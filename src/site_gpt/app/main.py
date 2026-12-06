@@ -45,6 +45,7 @@ from site_gpt.app.core.logging import (
 )
 from site_gpt.app.db.session import dispose_engine
 from site_gpt.app.services.redis import close_client, get_client
+from site_gpt.app.services.storage import log_storage_configuration
 from site_gpt.app.services.embed_guard import (
     EmbedTokenRefused,
     embed_token_error_response,
@@ -106,6 +107,10 @@ async def lifespan(_app: FastAPI):
     # Fail fast only when billing was explicitly enabled. The default/off path
     # remains independent of Stripe credentials and makes no provider calls.
     validate_billing_config()
+    # V6-40: say once, at boot, which store the uploaded bytes go to. The
+    # endpoint and the bucket are deployment facts, not secrets; no credential
+    # ever appears here.
+    log_storage_configuration()
     try:
         yield
     finally:

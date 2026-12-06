@@ -60,7 +60,7 @@ Turn any company website + extra documents into an embeddable AI chat bot (RAG).
 1. Register company → creates company + admin user
 2. Add website (URL + sitemap) → add/select pages → `POST /api/ingest`
 3. Worker crawls pages (`trafilatura`), chunks (1000/200), embeds, stores in `pgvector`
-4. Extra documents (text/file uploads in `uploads/`) are ingested the same way
+4. Extra documents (text/file uploads in the configured store) are ingested the same way
 5. Chat: `POST /api/chat` → embed question → pgvector similarity search (top 5, chunks further than `RAG_MAX_DISTANCE` discarded) → LLM answers with context + last 10 chat messages. When no chunk passes the threshold the bot replies "I don't have information about that" **without calling the LLM**
 6. Embed on any site via `GET /widget.js`
 
@@ -111,7 +111,7 @@ plans/                  # version plans (V1–V5) and the V2 spec
 scripts/                # gate_v3_4g … gate_v5_5g verification scripts, platform_owner.py,
                         # exercise_platform_disable.py (V6-11)
 tests/                  # unittest suite + node --test checks for widget.js
-uploads/                # uploaded attachment storage
+uploads/                # the local backend's root (the default store in development)
 ```
 
 ## Prerequisites
@@ -199,6 +199,13 @@ npm install && npm run dev   # :5173
 | `CRAWL_REFRESH_HOURS` | `24` | worker re-crawl interval; `0` disables the scheduler |
 | `RAG_MAX_DISTANCE` | `0.6` | max cosine distance for a retrieved chunk to count as context; above it the chunk is dropped and an empty result returns a canned "no information" reply without an LLM call. Lower = stricter, negative disables |
 | `MAX_UPLOAD_MB` | `20` | largest accepted upload or remote import (URL / Google Drive); enforced while streaming, larger requests get `413` and leave no file behind |
+| `STORAGE_BACKEND` | `local` | where the uploaded bytes live: `s3` for an S3-compatible bucket (the deployment target, D2) or `local` for this host's `uploads/` directory. Production refuses `local` unless `ALLOW_LOCAL_UPLOAD_STORAGE=true` says the deployment stands in for the bucket (V6-40) |
+| `OBJECT_STORAGE_ENDPOINT` | *(empty)* | the address of the S3-compatible service; empty means the provider's own endpoint (AWS S3), a self-hosted MinIO or rustFS needs its address |
+| `OBJECT_STORAGE_REGION` | `us-east-1` | the bucket's region |
+| `OBJECT_STORAGE_BUCKET` | *(empty)* | the bucket the uploaded objects are written to; it has to exist before the first upload |
+| `OBJECT_STORAGE_PREFIX` | `uploads` | the prefix every object is written under inside the bucket |
+| `OBJECT_STORAGE_ACCESS_KEY` / `OBJECT_STORAGE_SECRET_KEY` | *(empty)* | the bucket credentials. Both empty means the ambient credential chain (an instance role); only one of the two set is refused at boot, by setting name |
+| `ALLOW_LOCAL_UPLOAD_STORAGE` | `false` | lets a deployment run the local store under the production profile — the rehearsal's opt-out, and nothing else sets it |
 | `SITEMAP_SYNC_MAX_URLS` | `500` | most pages one sitemap sync may create; the response reports `added`/`total`/`truncated`, and syncing again continues with the rest (`0` disables) |
 | `DAILY_MESSAGE_LIMIT` | `1000` | **default** daily chat-message ceiling per website (the per-company `daily_message_limit` setting wins); counted in Redis and reset at UTC midnight; past it the visitor gets a friendly reply instead of an LLM call (`0` disables). Used whenever the company has no `daily_message_limit` row or its value is unusable |
 | `SQL_ECHO` | `false` | log every SQL statement (debugging only) |
@@ -327,7 +334,7 @@ same registry are seeded for every company but never published.
 | `digest_enabled`, `digest_hour`, `digest_day` | **no** | Weekly digest switch, UTC send hour and week start (default `false` / `9` / `monday`). The worker also needs the global `DIGEST_ENABLED`. |
 | `digest_recipients` | **no** | Comma-separated digest recipients; empty means every active admin/manager. |
 | `topic_clustering_enabled`, `topic_cluster_count` | **no** | V3 (F2) topic clustering: opt in to weekly named clusters (`false` by default) and choose how many one week may produce (default `5`, clamped to `1..8`). The worker clusters the **last complete** digest week once per `TOPIC_CLUSTER_INTERVAL_SECONDS`, sending at most `TOPIC_CLUSTER_MAX_MESSAGES` (500) visitor questions of 1000 characters each through **one** embedding call and naming every cluster in **one** LLM call (at most 8 groups × 5 quoted questions — see [Topic clustering](#topic-clustering-f2)). With the flag off, or for any interval that is not exactly whole completed digest weeks, the digest and both analytics routes keep the term-count `top_topics`. Clusters are derived data: erasing a conversation drops the weeks it appears in and `retention_days` expires them too |
-| `retention_days` | **no** | How long visitor data is kept (default `0` = for ever). The worker's daily retention job deletes `chat_messages`, `chat_feedback`, `handoff_requests`, `contacts`, `digest_log`, `conversations` (when the session's newest message is past the cutoff), `attachments` and `extra_documents` rows older than this, per company, in batches of 1000 rows per transaction (a document is kept while anything was attached to it inside the window) — an expired upload takes its file under `uploads/` and its document text plus the embeddings built from it, so an expired source stops answering questions instead of only losing its file. Set it, and press **Preview purge** to see the per-table counts first, in Settings → Privacy; **Apply purge now** does the same call with `dry_run: false` behind a confirmation, for when waiting for the daily worker is not acceptable. The endpoint is `POST /api/privacy/retention` (`dry_run` defaults to `true`). |
+| `retention_days` | **no** | How long visitor data is kept (default `0` = for ever). The worker's daily retention job deletes `chat_messages`, `chat_feedback`, `handoff_requests`, `contacts`, `digest_log`, `conversations` (when the session's newest message is past the cutoff), `attachments` and `extra_documents` rows older than this, per company, in batches of 1000 rows per transaction (a document is kept while anything was attached to it inside the window) — an expired upload takes its object out of the store and its document text plus the embeddings built from it, so an expired source stops answering questions instead of only losing its file. Set it, and press **Preview purge** to see the per-table counts first, in Settings → Privacy; **Apply purge now** does the same call with `dry_run: false` behind a confirmation, for when waiting for the daily worker is not acceptable. The endpoint is `POST /api/privacy/retention` (`dry_run` defaults to `true`). |
 | `session_message_limit` | **no** | V4 (F4) per-visitor-session message cap (`0` = unlimited, the default). Counted in Redis per `(website, session)`, refreshed on every accepted message, and checked **after** the per-IP limiter and **before** the daily quota — a capped refusal is a friendly reply that spends no daily budget, calls no LLM and never resets the session. Falls back to `SESSION_MESSAGE_LIMIT` for an empty or unusable value, and fails open when Redis is down. Admin only — **Settings → Privacy → Message limits** writes it through `PUT /api/settings` |
 | `sitemap_scan_enabled` | **no** | V4 (F4) daily sitemap diff scan for this company's `active` websites (`false` by default). The worker looks every `SITEMAP_SCAN_INTERVAL_SECONDS`, adds new pages up to `SITEMAP_SYNC_MAX_URLS` (the same rule as the **Sync Sitemap** button), and marks vanished pages inactive while deleting **every** document row for their URL — but only after a **fully successful, non-empty** fetch, so a transient error can never wipe a knowledge base. Ingest is queued only when something changed, through the same single-ingest claim |
 | `conversation_insights_enabled` | **no** | V4 (F2) per-conversation AI insights (`false` by default): sentiment, resolution outcome and a ≤ 280-character summary for settled conversations, at bounded provider cost (`INSIGHT_MAX_CONVERSATIONS` per run, `INSIGHT_TRANSCRIPT_CHARS` per conversation, `INSIGHT_BATCH_SIZE` per call — ≤ 5 LLM calls per company per run and zero embedding calls; see [Conversation insights (F2)](#conversation-insights-f2)). Rows are derived data and cascade with the conversation, so erasure and retention remove them without a second path |
@@ -898,8 +905,7 @@ follow `DOCS_ENABLED`. Uploads now follow D6 (V6-13): all five upload routes
 require a tenant admin, only PDF/DOCX/PPTX/TXT/Markdown/HTML are accepted, and
 the 20 MB ceiling is unchanged. Development and test profiles are unchanged.
 The other Wave 1 tasks have not started, no dependency or migration was added,
-and both flags stay false. Uploads still land in the local `uploads/` directory,
-so the launch cohort also needs the durable storage adapter. The decisions still open are listed in
+and both flags stay false. The decisions still open are listed in
 [`docs/preflight-v6.md`](docs/preflight-v6.md).
 
 ### V6 operations (Waves 3–4)
@@ -913,6 +919,7 @@ The production-facing material V6 added, and where each piece lives:
 | Browser acceptance | `tests/browser/`, `scripts/v6_32/` | The Playwright journey across `/`, `/pricing`, `/register`, `/login`, `/app` and `/platform` at a desktop and a mobile viewport. It needs no LLM, SMTP, Stripe or Redis. |
 | Dependency hygiene | [`docs/dependency-hygiene-v6.md`](docs/dependency-hygiene-v6.md) | The weekly advisory and licence review, the severity ladder, the exception process and the SBOM/retention decisions (V6-33). |
 | Deployment | [`docs/deployment-v6.md`](docs/deployment-v6.md), `deploy/` | The image, the staging and production topologies, the secrets, the deploy order, the expand/contract migration rule and the rollback path (V6-40). |
+| Uploaded bytes | `src/site_gpt/app/services/storage.py` | The object-storage adapter: the one place that knows where a file lives. The API writes through it, the worker reads an attachment's bytes back through it, the retention purge deletes through it. `STORAGE_BACKEND=s3` addresses an S3-compatible bucket; `local` keeps the bytes on this host's disk (the development default). The keys are the same uuid-named object names `attachments.file_url` has always held, so no migration was needed (V6-40). |
 | Backup and restore | [`docs/backup-restore-v6.md`](docs/backup-restore-v6.md), `scripts/v6_42/` | The backup procedure, the 30-day retention and the recorded restore rehearsal with its measured RPO/RTO evidence (V6-42). |
 | Incidents | [`docs/incident-runbook-v6.md`](docs/incident-runbook-v6.md) | What an operator does for an API, database, Redis, worker, provider, migration, upload or data incident, and how a rollback works (V6-43). |
 | Rollout and rollback | [`docs/rollout-v6.md`](docs/rollout-v6.md), `scripts/v6_44/` | The cohort ladder, the flags, the success and abort thresholds, the schema-compatibility rule and the rollback limits — plus the local rehearsal that showed the previous release still serves the expanded schema (V6-44). |
@@ -1347,9 +1354,9 @@ failing before, no vectors exist yet — ingest/crawl a website (settings → pa
 
 Extra documents no longer have to come from a local file picker. The `Attachment`
 table gained a `source` (`local` | `url` | `google_drive` | `youtube` | `notion`)
-+ `source_ref` column, and every source is normalized into a local file under
-`uploads/` so the rest of the RAG pipeline (`services/parse.py`, `worker.py`) is
-unchanged — only *how the bytes are fetched* differs. A `.pptx` deck is read by
++ `source_ref` column, and every source is normalized into the configured store
+(`services/storage.py`) so the rest of the RAG pipeline (`services/parse.py`,
+`worker.py`) is unchanged — only *how the bytes are fetched* differs. A `.pptx` deck is read by
 `parse.py` (every slide's text plus speaker notes) like a PDF or DOCX.
 
 - **Providers** — `services/sources.py` is a small provider registry

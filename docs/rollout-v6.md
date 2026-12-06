@@ -94,7 +94,7 @@ deployment's own logs and the `/health` endpoint — no new vendor is needed.
 | Worker backlog | no job older than 15 min, and the backlog below 100 rows | the job queue's own rows (`job_queue`) |
 | Job failures | below 1% of jobs over 24 h, and no repeat of the same failure | `worker.job.failed` events |
 | Redis | `maxmemory-policy` is `noeviction` and persistence is on | the provider console, or `CONFIG GET` where it is allowed |
-| Disk | below 70% on the database and the upload volume | the provider console |
+| Disk | below 70% on the database and the object store's storage | the provider console |
 | Support | no open critical report, and no more than two non-critical reports per week | the support channel D11 names |
 | Cost | the provider bill within the budget D2's capacity assumption set | the provider's usage page |
 
@@ -163,7 +163,7 @@ This is the part operators get wrong under pressure, so it is written down.
 
 | | A rollback | A restore |
 |---|---|---|
-| What it changes | the running application and its configuration | the database and the upload volume, to a point in time |
+| What it changes | the running application and its configuration | the database and the object store's objects, to a point in time |
 | What it needs | the previous artifact, which the release registry keeps | a backup, and the RPO's worth of writes that follow it |
 | Data written after the deploy | **kept** | **lost** |
 | Schema | unchanged — the schema stays at the current head | rewound to the backup's schema |

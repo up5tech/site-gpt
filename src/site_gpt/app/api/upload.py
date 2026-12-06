@@ -1,4 +1,5 @@
 import os
+import tempfile
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -8,6 +9,7 @@ from site_gpt.app import models
 from site_gpt.app.core.auth import get_admin_user
 from site_gpt.app.core.config import MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 from site_gpt.app.db.session import get_db
+from site_gpt.app.services import storage
 from site_gpt.app.services.net_guard import UnsafeUrl
 from site_gpt.app.services.sources import (
     AcquiredFile,
@@ -97,6 +99,28 @@ async def _stream_to_disk(file: UploadFile, file_path: str) -> int:
     return total
 
 
+async def _store_upload(file: UploadFile, key: str) -> int:
+    """Stream an upload into the configured store and return the byte count.
+
+    The body is streamed to a temporary file first — never into the store
+    itself — so an oversized or failed upload leaves no object behind, and so
+    the byte limit is enforced while the body is read rather than after it.
+    The store then takes the bytes under `key`, which is the object name the
+    attachment row will point at.
+    """
+    handle, temp_path = tempfile.mkstemp(prefix="site-gpt-upload-")
+    os.close(handle)
+    try:
+        written = await _stream_to_disk(file, temp_path)
+        storage.get_storage().save_file(
+            key, temp_path, content_type=file.content_type
+        )
+        return written
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
 class UrlUploadIn(BaseModel):
     url: str
     # Optional bearer token for authenticated/protected URLs.
@@ -129,8 +153,8 @@ def _save_attachment(
     source: str,
     source_ref: str | None = None,
 ) -> dict:
-    """Persist fetched bytes as a local file under uploads/ and create an
-    Attachment row. Returns the same shape the frontend already expects.
+    """Persist fetched bytes in the configured store and create an Attachment
+    row. Returns the same shape the frontend already expects.
 
     Every remote-import route ends here, so the D6 format check lives here too:
     a URL that serves a `.zip`, or a Drive file whose name is unsupported, is
@@ -141,10 +165,9 @@ def _save_attachment(
     ext = os.path.splitext(original_name)[1]
     safe_name = f"{uuid4().hex}{ext}"
 
-    os.makedirs("uploads", exist_ok=True)
-    file_path = os.path.join("uploads", safe_name)
-    with open(file_path, "wb") as f:
-        f.write(acquired.content)
+    storage.get_storage().save_bytes(
+        safe_name, acquired.content, content_type=acquired.content_type
+    )
 
     attachment = models.Attachment(
         filename=original_name,
@@ -184,9 +207,7 @@ async def upload_file(
     ext = os.path.splitext(original_name)[1]
     safe_name = f"{uuid4().hex}{ext}"
 
-    os.makedirs("uploads", exist_ok=True)
-    file_path = os.path.join("uploads", safe_name)
-    file_size = await _stream_to_disk(file, file_path)
+    file_size = await _store_upload(file, safe_name)
 
     fileUpload = models.Attachment(
         filename=original_name,

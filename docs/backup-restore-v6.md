@@ -15,7 +15,7 @@ Two things, and a restore must bring back both:
 | What | Where it lives today | How it is backed up |
 |---|---|---|
 | **The application database** | Managed PostgreSQL with pgvector, private network only. Every application table: tenants, users, settings, websites, documents, embeddings, attachments, conversations, chat messages, jobs, audit rows. | A logical dump of the whole database (`pg_dump`) and the managed instance's own automated backups, on the same daily schedule. The dump is what the rehearsal restores; the provider's backup is the faster path to a recovery point. |
-| **The upload volume** | The container's `uploads/` directory — `api/upload.py` writes there and `services/retention.py` unlinks from there. Once the object-storage adapter lands (a V6-40 prerequisite), it is the bucket instead. | A daily copy of the volume into the backup store, encrypted, on the same schedule as the database. |
+| **The object store (the upload bucket)** | The managed bucket the uploaded bytes live in, reached through the storage adapter (`services/storage.py`). The rehearsal's stand-in is a local S3-compatible service; the managed deployment has no upload volume at all. | A daily copy of the bucket's objects into the backup store, encrypted, on the same schedule as the database. |
 
 **Not backed up, on purpose:**
 
@@ -31,7 +31,7 @@ D3 fixes the interval: **encrypted daily backups**, which is exactly the **RPO 2
 Two things must be configured by the operator, in the provider's console:
 
 1. **Managed PostgreSQL**: automated backups on a 24-hour schedule, with a point-in-time-recovery window of **at least 24 hours** so a recovery point inside the day is reachable. The daily schedule is the floor, not the target — a PITR window longer than 24 h reduces the data loss after an incident without changing the stated RPO.
-2. **The upload volume**: a daily copy into the backup store. It must be on the **same schedule as the database**, because a database snapshot with a missing upload volume is a half-restored system — which is exactly what the rehearsal's upload-to-row check catches.
+2. **The object store**: a daily copy of the bucket's objects into the backup store. It must be on the **same schedule as the database**, because a database snapshot with no matching objects is a half-restored system — which is exactly what the rehearsal's upload-to-row check catches.
 
 Both must run unattended and must page or alert on failure. A backup that failed silently is a backup that does not exist.
 
@@ -58,20 +58,20 @@ The rehearsal exercises the same 30-day rule on its own backup store: it writes 
 
 **Step 0 — decide and announce.** The owner decides that a restore is needed and opens the incident. Record the recovery point being targeted and why the live state is being abandoned.
 
-**Step 1 — restore into isolated staging.** Restore the database into a fresh, empty staging instance (never over an existing database) and the upload volume into a fresh, empty directory. The rehearsal script does exactly this against two throwaway databases; for the managed deployment the equivalent is a provider-side restore into a new instance plus a copy of the upload volume into an empty directory.
+**Step 1 — restore into isolated staging.** Restore the database into a fresh, empty staging instance (never over an existing database) and the bucket's objects into a fresh, empty bucket. The rehearsal script does exactly this against two throwaway databases; for the managed deployment the equivalent is a provider-side restore into a new instance plus a copy of the bucket's objects into an empty bucket.
 
 **Step 2 — verify before anything points at it.** These are the rehearsal's checks, and they are the pass conditions:
 
 - the restored `alembic_version` equals the single head **read from the migration chain**, and `alembic upgrade head` against the restored database is a no-op;
 - the PostgreSQL and pgvector versions match the ones the data was written with;
 - every application table's row count matches the source, table by table;
-- every `attachments` row has its file in the restored upload volume, and every restored file has a row;
+- every `attachments` row has its object in the restored bucket, and every restored object has a row;
 - the application boots against the restored database and `/health` and `/health/ready` answer with a live database;
 - for any company whose data was erased after the backup was taken, the erasure is **re-applied** to the restored copy (see §7).
 
 **Step 3 — reconcile Redis.** Redis is not restored. Let the restored `job_queue` rows rebuild the queue, and check the managed Redis instance's `maxmemory-policy` and `appendonly` before traffic returns — a `queue:jobs` that can be evicted is a lost backlog.
 
-**Step 4 — cut over.** Point the API and worker at the restored database and the restored upload volume, then start the API first and the worker second, and watch `/health/ready` and the queue depth. Do not re-point the live database: the restored instance becomes the live one.
+**Step 4 — cut over.** Point the API and worker at the restored database and the restored bucket, then start the API first and the worker second, and watch `/health/ready` and the queue depth. Do not re-point the live database: the restored instance becomes the live one.
 
 **Step 5 — record the evidence.** The recovery point, the times, the integrity checks and the owner — the same shape as [`restore-evidence.md`](../scripts/v6_42/evidence/restore-evidence.md). A restore without recorded evidence is not a completed restore.
 
@@ -103,7 +103,7 @@ reporting success says that a job ran, not that the artifact can be restored.
 The job can succeed and the artifact still be unusable:
 
 - the artifact is corrupt, truncated, or was written with a different passphrase than the one the operator has;
-- the backup covers the database but not the upload volume, so half the tenant's content is missing;
+- the backup covers the database but not the bucket's objects, so half the tenant's content is missing;
 - the dump's Alembic version is behind the code that will run against it, so the application starts against a schema it does not expect;
 - the dump restores but the pgvector version differs, so the embeddings do not load;
 - the restore was never actually run — the backup was only ever *taken*;
@@ -113,13 +113,13 @@ Only a **performed restore, with recorded integrity checks, an owner and a date*
 
 ## 9. What this repository's rehearsal proves, and what it cannot
 
-**It proves the procedure.** That a logical dump and an upload-volume archive taken from this application restore into a separate database with the right Alembic state, the same rows in every table and the same files, that the upload-to-row check catches a half-restore (a negative control runs it against an empty volume and it must fail), that the application boots against the restored database, and that the 30-day expiry rule expires what it should.
+**It proves the procedure.** That a logical dump and an archive of the uploaded objects taken from this application restore into a separate database with the right Alembic state, the same rows in every table and the same objects, that the upload-to-row check catches a half-restore (a negative control runs it against an empty store and it must fail), that the application boots against the restored database, and that the 30-day expiry rule expires what it should. The rehearsal runs against the local backend of the storage adapter (its own throwaway directory); the managed deployment's objects are backed up by the provider, and that copy is an operator action below.
 
 **It cannot prove the managed deployment.** These remain operator actions, each to be confirmed in the provider console and recorded before launch:
 
 - that the managed PostgreSQL instance really takes daily backups, with the PITR window D3 requires;
 - that the provider encrypts the storage and the backup objects at rest;
-- that the upload volume's daily copy actually runs and completes;
+- that the object store's daily copy of the bucket actually runs and completes;
 - that the backup store's 30-day lifecycle rule deletes what it should;
 - that a restore of a production-sized database completes inside the 8-hour RTO;
 - that the restored instance is reachable on the private network with the right credentials and no public listener.
